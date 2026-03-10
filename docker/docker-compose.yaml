@@ -1,0 +1,60 @@
+services:
+  deberta-train:
+    image: mzx/deberta-train:2.2.2-cuda12.1-cudnn8-runtime
+    container_name: deberta-train-mzx
+    security_opt:
+      - seccomp:unconfined   
+    restart: always
+    init: true
+    ports:
+      - "4422:22"
+
+    # PyTorch DataLoader 多 worker 需要较大共享内存
+    shm_size: "8g"
+
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+
+    pids_limit: -1
+
+    ulimits:
+      nproc: -1
+      nofile:
+        soft: 65535
+        hard: 65535
+
+    volumes:
+      - dev_home:/home/dev
+      - ./:/home/dev/deberta
+      - ../models:/models
+      - ./id_rsa.pub:/home/dev/.ssh/authorized_keys
+
+    working_dir: /home/dev/deberta
+
+    # 挂载公钥并启动 sshd（前台运行，容器不会退出）
+    command: >
+      bash -c "
+      chmod 600 /home/dev/.ssh/authorized_keys &&
+      chown dev:dev /home/dev/.ssh/authorized_keys &&
+      /usr/sbin/sshd -D
+      "
+
+    healthcheck:
+      test: ["CMD-SHELL", "ssh -o StrictHostKeyChecking=no -p 22 dev@localhost echo ok || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  dev_home:
+    driver: local
