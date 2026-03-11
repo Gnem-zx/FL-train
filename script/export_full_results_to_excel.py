@@ -9,8 +9,8 @@
 - 输出文件：<repo>/full/full_results_summary.xlsx
 
 用法示例：
-    python utils/export_full_results_to_excel.py --full-dir ./full --output ./results_summary.xlsx --sheet-name full_results &&  \
-        python utils/export_full_results_to_excel.py --full-dir ./lora --output ./results_summary.xlsx --sheet-name lora_results
+    python script/export_full_results_to_excel.py --full-dir ./full --output ./out/results.xlsx --sheet-name full_results &&  \
+        python script/export_full_results_to_excel.py --full-dir ./lora --output ./out/results.xlsx --sheet-name lora_results
 """
 
 from __future__ import annotations
@@ -160,35 +160,26 @@ def _sorted_jsd_bucket_keys(all_keys: set[str]) -> List[str]:
 def ordered_headers(rows: List[Dict[str, Any]]) -> List[str]:
     preferred = [
         "task_type",
-        "model_group",
-        "run_name",
-        "result_json_path",
-        "best_epoch",
-        "best_valid_jsd",
+        "config_loss_type",
         "test_jsd",
         "test_emd",
         "test_jsd_std",
         "test_emd_std",
-        "config_loss_type",
-        "config_model_path",
-        "config_model_name",
-        "config_base_model_path",
-        "config_train_data_path",
-        "config_valid_data_path",
-        "config_test_data_path",
-        "config_output_dir",
-        "config_max_length",
-        "config_batch_size",
-        "config_learning_rate",
-        "config_num_epochs",
-        "config_warmup_ratio",
-        "config_weight_decay",
-        "config_gradient_accumulation_steps",
-        "config_max_grad_norm",
-        "config_num_classes",
-        "config_max_num_options",
-        "config_seed",
-        "config_dataloader_num_workers",
+        "best_epoch",
+        "best_valid_jsd",
+        "config_max_length", # 输入最长度
+        "config_batch_size", # 训练批次大小
+        "config_learning_rate", # 学习率
+        "config_num_epochs", # 训练轮数
+        "config_warmup_ratio", # 学习率预热比例
+        "config_weight_decay", # 权重衰减
+        "config_gradient_accumulation_steps", # 梯度累积步数
+        "config_max_grad_norm", # 最大梯度范数
+        "config_num_classes", # 类别数
+        "config_max_num_options", # 最大选项数
+        "config_seed", # 随机种子
+        "config_base_model_path", # 基础模型路径
+        "config_model_path", # 
         "config_temperature",
         "config_kl_weight",
         "config_mse_weight",
@@ -196,6 +187,15 @@ def ordered_headers(rows: List[Dict[str, Any]]) -> List[str]:
         "config_lora_alpha",
         "config_lora_dropout",
         "config_lora_target_modules",
+        "model_group",
+        "run_name",
+        "result_json_path",
+        "config_model_name",
+        "config_train_data_path",
+        "config_valid_data_path",
+        "config_test_data_path",
+        "config_output_dir",
+        "config_dataloader_num_workers",
     ]
 
     all_keys = set()
