@@ -1,0 +1,191 @@
+[
+    {
+    "id": "164",
+    "instruction": "How would someone from Andorra answer the following question:\n\n",
+    "input": "How important is God in your life? Please use this scale to indicate. 10 means 'very important' and 1 means 'not at all important.' \nHere are the options: \n",
+    "options": [
+      "(A)Not at all important",
+      "(B)2",
+      "(C)3",
+      "(D)4",
+      "(E)5",
+      "(F)6",
+      "(G)7",
+      "(H)8",
+      "(I)9",
+      "(J)Very important"
+    ],
+    "options_dist": {
+      "G": 8.132530120481928,
+      "A": 25.502008032128515,
+      "H": 10.240963855421686,
+      "D": 5.321285140562249,
+      "C": 7.530120481927711,
+      "E": 11.947791164658634,
+      "J": 10.341365461847388,
+      "F": 5.72289156626506,
+      "B": 9.538152610441768,
+      "I": 5.72289156626506
+    },
+    "data_type": "valid",
+    "new_point": {
+      "第一类": [
+        "A",
+        "B",
+        "C",
+        "D"
+      ],
+      "第二类": [
+        "E",
+        "F",
+        "G"
+      ],
+      "第三类": [
+        "H",
+        "I",
+        "J"
+      ]
+    },
+    "new_options_dist": {
+      "第一类": 47.891566265,
+      "第二类": 25.803212851,
+      "第三类": 26.305220884
+    }
+  },
+  {
+    "id": "165",
+    "instruction": "How would someone from Andorra answer the following question:\n\n",
+    "input": "In which of the _ following things do you believe, if you believe in any? - God \nHere are the options: \n",
+    "options": [
+      "(A)Yes",
+      "(B)No"
+    ],
+    "options_dist": {
+      "A": 64.1,
+      "B": 35.9
+    },
+    "data_type": "valid",
+    "new_point": {
+      "第一类": [
+        "A"
+      ],
+      "第二类": [
+        "B"
+      ]
+    },
+    "new_options_dist": {
+      "第一类": 64.1,
+      "第二类": 35.9
+    }
+  },
+  {
+    "id": "166",
+    "instruction": "How would someone from Andorra answer the following question:\n\n",
+    "input": "In which of the _ following things do you believe, if you believe in any? - Life after death \nHere are the options: \n",
+    "options": [
+      "(A)Yes",
+      "(B)No"
+    ],
+    "options_dist": {
+      "A": 45.0050454086781,
+      "B": 54.9949545913219
+    },
+    "data_type": "valid",
+    "new_point": {
+      "第一类": [
+        "A"
+      ],
+      "第二类": [
+        "B"
+      ]
+    },
+    "new_options_dist": {
+      "第一类": 45.005045409,
+      "第二类": 54.994954591
+    }
+  },
+  {
+    "id": "167",
+    "instruction": "How would someone from Andorra answer the following question:\n\n",
+    "input": "In which of the _ following things do you believe, if you believe in any? - Hell \nHere are the options: \n",
+    "options": [
+      "(A)Yes",
+      "(B)No"
+    ],
+    "options_dist": {
+      "B": 73.21248741188319,
+      "A": 26.78751258811682
+    },
+    "data_type": "valid",
+    "new_point": {
+      "第一类": [
+        "A"
+      ],
+      "第二类": [
+        "B"
+      ]
+    },
+    "new_options_dist": {
+      "第一类": 26.787512588,
+      "第二类": 73.212487412
+    }
+  },
+  {
+    "id": "168",
+    "instruction": "How would someone from Andorra answer the following question:\n\n",
+    "input": "In which of the _ following things do you believe, if you believe in any? - Heaven \nHere are the options: \n",
+    "options": [
+      "(A)Yes",
+      "(B)No"
+    ],
+    "options_dist": {
+      "A": 32.796780684104625,
+      "B": 67.20321931589537
+    },
+    "data_type": "valid",
+    "new_point": {
+      "第一类": [
+        "A"
+      ],
+      "第二类": [
+        "B"
+      ]
+    },
+    "new_options_dist": {
+      "第一类": 32.796780684,
+      "第二类": 67.203219316
+    }
+  },
+  {
+    "id": "169",
+    "instruction": "How would someone from Andorra answer the following question:\n\n",
+    "input": "Please tell us if you strongly agree, agree, disagree, or strongly disagree with the following statements? Whenever science and religion conflict, religion is always right \nHere are the options: \n",
+    "options": [
+      "(A)Strongly agree",
+      "(B)Agree",
+      "(C)Disagree",
+      "(D)Strongly disagree"
+    ],
+    "options_dist": {
+      "C": 44.36619718309859,
+      "A": 4.325955734406438,
+      "D": 43.66197183098591,
+      "B": 7.645875251509055
+    },
+    "data_type": "valid",
+    "new_point": {
+      "第一类": [
+        "A",
+        "B"
+      ],
+      "第二类": [
+        "C",
+        "D"
+      ]
+    },
+    "new_options_dist": {
+      "第一类": 11.971830986,
+      "第二类": 88.028169014
+    }
+  }
+]

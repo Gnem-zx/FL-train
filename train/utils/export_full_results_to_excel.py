@@ -9,8 +9,8 @@
 - 输出文件：<repo>/full/full_results_summary.xlsx
 
 用法示例：
-    python script/export_full_results_to_excel.py --full-dir ./full --output ./out/results.xlsx --sheet-name full_results &&  \
-        python script/export_full_results_to_excel.py --full-dir ./lora --output ./out/results.xlsx --sheet-name lora_results
+    python -m utils.export_full_results_to_excel --full-dir /home/dev/deberta/out/full --output /home/dev/deberta/out/results313.xlsx --sheet-name full_results &&  \
+        python -m utils.export_full_results_to_excel --full-dir /home/dev/deberta/out/lora --output /home/dev/deberta/out/results313.xlsx --sheet-name lora_results
 """
 
 from __future__ import annotations
@@ -162,6 +162,7 @@ def ordered_headers(rows: List[Dict[str, Any]]) -> List[str]:
         "task_type",
         "config_loss_type",
         "test_jsd",
+        "config_learning_rate", # 学习率
         "test_emd",
         "test_jsd_std",
         "test_emd_std",
@@ -169,7 +170,6 @@ def ordered_headers(rows: List[Dict[str, Any]]) -> List[str]:
         "best_valid_jsd",
         "config_max_length", # 输入最长度
         "config_batch_size", # 训练批次大小
-        "config_learning_rate", # 学习率
         "config_num_epochs", # 训练轮数
         "config_warmup_ratio", # 学习率预热比例
         "config_weight_decay", # 权重衰减

@@ -1,6 +1,9 @@
 *.pub
 
-*.xlsx
+
+out/full/
+out/lora/
+
 
 # Python cache
 __pycache__/

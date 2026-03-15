@@ -11,6 +11,7 @@ import numpy as np
 import torch
 
 
+
 def set_seed(seed: int):
     """
     设置随机种子以确保实验可复现。
@@ -98,7 +99,6 @@ def load_data(data_path: str) -> List[Dict]:
     with open(data_path, "r", encoding="utf-8") as f:
         data = json.load(f)
     return data
-
 
 def filter_missing_fields(
     data: List[Dict],

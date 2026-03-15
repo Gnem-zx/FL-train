@@ -23,28 +23,27 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 from transformers import DebertaV2Tokenizer, get_linear_schedule_with_warmup
 
-from model import (
-    DistributionLoss, #损失函数
-    DistributionPredictionModel, # 模型头定义
-    compute_metrics,  # 评估函数
-    print_prediction_examples, # 打印示例
+from full.model import (
+    DistributionLoss,
+    DistributionPredictionModel,
+    compute_metrics,
+    print_prediction_examples,
     print_training_examples,
 )
 
-from dataset import CoarseGrainedDataset , MultipleChoiceCollator
+from full.dataset import CoarseGrainedDataset, MultipleChoiceCollator
 
-from utils import (
-    analyze_class_distribution, # 分析类别分布
-    filter_missing_fields, # 过滤缺失字段
-    load_config, # 加载配置
-    load_data, # 加载数据
-    set_seed, # 设置随机种子
-    setup_logger, # 设置日志记录器
+from utils.myutils import (
+    analyze_class_distribution,
+    filter_missing_fields,
+    load_config,
+    load_data,
+    set_seed,
+    setup_logger,
 )
 
-
-DEFAULT_CONFIG_PATH = "full.json"
-
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_CONFIG_PATH = os.path.join(BASE_DIR, "full.json")
 
 def parse_args() -> argparse.Namespace:
     """解析命令行参数。"""
