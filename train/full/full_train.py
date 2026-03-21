@@ -4,8 +4,8 @@
 全参数训练脚本 - 训练 DeBERTa-v3-base 模型预测粗粒度选项概率分布。
 
 使用方法:
-1. python full_train.py --config full.json --u 1
-2. python full_train.py --lr 1e-6 --u 1
+1. python  -m full.full_train --config full.json --u 1
+2. python  -m full.full_train --lr 1e-6 --u 1
 """
 
 import argparse
@@ -14,14 +14,20 @@ import logging
 import math
 import os
 import sys
+import textwrap
 from datetime import datetime
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 from transformers import DebertaV2Tokenizer, get_linear_schedule_with_warmup
+
+try:
+    from torch.utils.tensorboard import SummaryWriter
+except ImportError:  # pragma: no cover
+    SummaryWriter = None
 
 from full.model import (
     DistributionLoss,
@@ -44,14 +50,77 @@ from utils.myutils import (
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CONFIG_PATH = os.path.join(BASE_DIR, "full.json")
+SUPPORTED_LOSSES = ["jsd", "kl_mse", "cross_entropy"]
+
+
+def save_training_visualization(history: List[Dict[str, float]], output_dir: str, logger: logging.Logger) -> None:
+    """保存训练历史并尝试导出 loss 可视化图片。"""
+    history_path = os.path.join(output_dir, "history.json")
+    with open(history_path, "w", encoding="utf-8") as f:
+        json.dump(history, f, indent=2, ensure_ascii=False)
+    logger.info(f"训练曲线数据已保存至: {history_path}")
+
+    if not history:
+        return
+
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError:
+        logger.warning("未安装 matplotlib，跳过静态曲线导出（可使用 TensorBoard 查看实时曲线）")
+        return
+
+    epochs = [int(item["epoch"]) for item in history]
+    train_losses = [float(item["train_loss"]) for item in history]
+    valid_losses = [float(item["valid_loss"]) for item in history]
+
+    plt.figure(figsize=(8, 5))
+    plt.plot(epochs, train_losses, marker="o", label="train_loss")
+    plt.plot(epochs, valid_losses, marker="s", label="valid_loss")
+    plt.xlabel("Epoch")
+    plt.ylabel("Loss")
+    plt.title("Training/Validation Loss Curve")
+    plt.grid(True, linestyle="--", alpha=0.4)
+    plt.legend()
+    plt.tight_layout()
+
+    loss_plot_path = os.path.join(output_dir, "loss_curve.png")
+    plt.savefig(loss_plot_path, dpi=200)
+    plt.close()
+    logger.info(f"静态 loss 曲线已保存至: {loss_plot_path}")
 
 def parse_args() -> argparse.Namespace:
     """解析命令行参数。"""
-    parser = argparse.ArgumentParser(description="全参数训练DeBERTa模型预测粗粒度概率分布")
-    config_group = parser.add_mutually_exclusive_group()
-    config_group.add_argument("--config", type=str, help="配置文件路径")
-    config_group.add_argument("--lr", type=float, help=f"覆盖 {DEFAULT_CONFIG_PATH} 中的 learning_rate")
+    parser = argparse.ArgumentParser(
+        description="全参数训练 DeBERTa 模型预测粗粒度概率分布",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=textwrap.dedent(f"""
+                示例:
+                  # 使用配置文件训练
+                  python full_train.py --config full.json
+
+                  # 覆盖默认配置中的参数
+                  python full_train.py --lr 1e-5 --loss kl_mse --epochs 20 --u 0
+
+                  # 使用默认配置（{DEFAULT_CONFIG_PATH}）
+                  python full_train.py
+            """),
+    )
+    parser.add_argument("--config", type=str, help="配置文件路径")
+    parser.add_argument("--lr", type=float, help=f"覆盖配置文件中的学习率")
     parser.add_argument("--u", type=int, default=1, help="使用的 GPU 编号，默认值为 1")
+    parser.add_argument(
+        "--loss",
+        type=str,
+        default="jsd",
+        choices=SUPPORTED_LOSSES,
+        metavar="LOSS",
+        help=(
+            "覆盖配置文件中的损失函数。"
+            f"可选: {{{', '.join(SUPPORTED_LOSSES)}}}。"
+            "默认: jsd。"
+        ),
+    )
+    parser.add_argument("--epochs", type= int , default= 10 , help="覆盖配置文件中的训练轮次，默认10")
     return parser.parse_args()
 
 
@@ -62,6 +131,13 @@ def resolve_config(args: argparse.Namespace) -> Tuple[Dict, str]:
 
     if args.lr is not None:
         config["learning_rate"] = args.lr
+
+    if args.loss is not None:
+        config["loss_type"] = args.loss
+        config["output_dir"] = config["output_dir"] + '/'+ args.loss # 拼接路径
+
+    if args.epochs is not None:
+        config["num_epochs"] = args.epochs
 
     return config, config_path
 
@@ -94,7 +170,9 @@ def train_epoch(
     gradient_accumulation_steps: int = 1,
     use_fp16: bool = False,
     scaler: Optional[torch.amp.GradScaler] = None,
-) -> float:
+    writer: Optional[Any] = None,
+    global_step: int = 0,
+) -> Tuple[float, int]:
     """训练一个 epoch。"""
     model.train()
     total_loss = 0.0
@@ -154,6 +232,11 @@ def train_epoch(
             scheduler.step()
             optimizer.zero_grad(set_to_none=True)
 
+            global_step += 1
+            if writer is not None:
+                writer.add_scalar("train/loss_step", loss_value, global_step)
+                writer.add_scalar("train/lr", scheduler.get_last_lr()[0], global_step)
+
         total_loss += loss_value
         num_steps += 1
 
@@ -195,7 +278,7 @@ def train_epoch(
             f"Avg Peak Memory: {interval_avg_peak_memory:.2f} GB, Max Peak Memory: {interval_max_peak_memory:.2f} GB"
         )
 
-    return total_loss / num_steps
+    return total_loss / num_steps, global_step
 
 
 def evaluate(
@@ -285,6 +368,14 @@ def main():
     if args.lr is not None:
         logger.info(f"通过命令行覆盖学习率: {args.lr:.2e}")
     logger.info(f"配置内容: {json.dumps(config, indent=2, ensure_ascii=False)}")
+
+    writer = None
+    tb_log_dir = os.path.join(output_dir, "tb")
+    if SummaryWriter is not None:
+        writer = SummaryWriter(log_dir=tb_log_dir)
+        logger.info(f"TensorBoard 日志目录: {tb_log_dir}")
+    else:
+        logger.warning("未安装 tensorboard，跳过实时可视化日志写入")
 
     config_save_path = os.path.join(output_dir, "config.json")
     with open(config_save_path, "w", encoding="utf-8") as f:
@@ -414,13 +505,15 @@ def main():
     logger.info("开始训练...")
     best_jsd = 0.0
     best_epoch = 0
+    global_step = 0
+    history: List[Dict[str, float]] = []
 
     for epoch in range(config["num_epochs"]):
         logger.info(f"\n{'=' * 50}")
         logger.info(f"Epoch {epoch + 1}/{config['num_epochs']}")
         logger.info(f"{'=' * 50}")
 
-        train_loss = train_epoch(
+        train_loss, global_step = train_epoch(
             model,
             train_loader,
             optimizer,
@@ -433,6 +526,8 @@ def main():
             gradient_accumulation_steps=gradient_accumulation_steps,
             use_fp16=use_fp16,
             scaler=scaler,
+            writer=writer,
+            global_step=global_step,
         )
         logger.info(f"训练损失: {train_loss:.4f}")
 
@@ -447,6 +542,23 @@ def main():
         logger.info(f"验证损失: {valid_loss:.4f}")
         logger.info(f"验证JSD: {valid_metrics['jsd']:.4f} (±{valid_metrics['jsd_std']:.4f})")
         logger.info(f"验证EMD: {valid_metrics['emd']:.4f} (±{valid_metrics['emd_std']:.4f})")
+
+        if writer is not None:
+            writer.add_scalar("epoch/train_loss", train_loss, epoch + 1)
+            writer.add_scalar("epoch/valid_loss", valid_loss, epoch + 1)
+            writer.add_scalar("epoch/valid_jsd", valid_metrics["jsd"], epoch + 1)
+            writer.add_scalar("epoch/valid_emd", valid_metrics["emd"], epoch + 1)
+
+        history.append(
+            {
+                "epoch": epoch + 1,
+                "global_step": global_step,
+                "train_loss": float(train_loss),
+                "valid_loss": float(valid_loss),
+                "valid_jsd": float(valid_metrics["jsd"]),
+                "valid_emd": float(valid_metrics["emd"]),
+            }
+        )
 
         for key in sorted(valid_metrics.keys()):
             if key.startswith("jsd_") and key.endswith("class"):
@@ -518,6 +630,10 @@ def main():
     results_path = os.path.join(output_dir, "results.json")
     with open(results_path, "w", encoding="utf-8") as f:
         json.dump(results, f, indent=2, ensure_ascii=False)
+
+    save_training_visualization(history, output_dir, logger)
+    if writer is not None:
+        writer.close()
 
     logger.info("\n训练完成！")
     logger.info(f"最佳验证JSD: {best_jsd:.4f} (Epoch {best_epoch})")

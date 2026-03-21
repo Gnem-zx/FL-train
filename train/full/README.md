@@ -34,6 +34,21 @@ python full_train.py --lr 1e-6 --u 1
 - --lr：直接覆盖配置文件中的 learning_rate，与 --config 二选一。
 - --u：指定 GPU 编号，脚本内部会映射到 cuda:u。
 
+### 2.1 可视化 loss（推荐）
+
+训练期间脚本会自动写入 TensorBoard 日志到本次实验目录下的 `tb/`，并在训练结束后额外输出：
+
+- `history.json`：每个 epoch 的 train/valid loss、JSD、EMD
+- `loss_curve.png`：train_loss 与 valid_loss 的静态曲线图（需安装 matplotlib）
+
+启动 TensorBoard：
+
+```bash
+tensorboard --logdir /home/dev/deberta/out/full
+```
+
+然后在浏览器打开命令行打印的地址（默认通常是 `http://localhost:6006`）。
+
 ---
 
 ## 3. 训练流程

@@ -6,12 +6,8 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
-import torch.nn as nn
-import torch.nn.functional as F
-from scipy.spatial import distance
-from scipy.stats import wasserstein_distance
 from torch.utils.data import Dataset
-from transformers import AutoModelForMultipleChoice
+
 
 
 #================================数据集定义================================

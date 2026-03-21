@@ -33,6 +33,26 @@ CUDA_VISIBLE_DEVICES=4 python lora_train.py --config lora.json
 - --config：指定配置文件路径；如果不传，默认读取当前脚本同目录下的 lora.json。
 - CUDA_VISIBLE_DEVICES：由外部控制使用哪张 GPU，脚本内部会自动选择 cuda 或 cpu。
 
+### 2.1 可视化 loss（推荐）
+
+训练期间脚本会按配置写入 TensorBoard 日志，并在训练结束后输出训练历史文件：
+
+- `tb_enable`：是否启用 TensorBoard 实时日志（默认 `true`）
+- `tb_log_subdir`：TensorBoard 日志子目录（默认 `tb`）
+- `plot_after_train`：是否在训练后保存 `loss_curve.png`（默认 `true`，需安装 matplotlib）
+
+本次实验目录（`lora_train_时间戳`）中会生成：
+
+- `tb/`：TensorBoard 标量日志（step/epoch loss、lr、valid 指标）
+- `history.json`：每个 epoch 的 `train_loss`、`valid_loss`、`valid_jsd`、`valid_emd`
+- `loss_curve.png`：训练/验证 loss 静态图
+
+启动 TensorBoard：
+
+```bash
+tensorboard --logdir /home/dev/deberta/out/lora
+```
+
 ---
 
 ## 3. 代码结构

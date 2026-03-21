@@ -10,6 +10,8 @@ from scipy.spatial import distance
 from scipy.stats import wasserstein_distance
 from transformers import AutoConfig, AutoModel
 
+from utils.myutils import normalize_distribution, compute_jsd_score, compute_emd_score
+
 
 class FineGrainedDistributionModel(nn.Module):
 	"""基于 DeBERTa + LoRA 的细粒度选项分布预测模型。"""
@@ -213,43 +215,7 @@ class FineGrainedDistributionLoss(nn.Module):
 		return -(target_probs * log_pred * mask).sum() / pred_probs.size(0)
 
 
-def compute_weighted_emd(pred_probs: np.ndarray, gold_probs: np.ndarray) -> float:
-	pred_probs = safe_normalize_distribution(pred_probs)
-	gold_probs = safe_normalize_distribution(gold_probs)
-	if pred_probs.size == 0:
-		return 0.0
-	support = np.arange(len(pred_probs), dtype=np.float64)
-	return float(
-		wasserstein_distance(
-			u_values=support,
-			v_values=support,
-			u_weights=pred_probs.astype(np.float64, copy=False),
-			v_weights=gold_probs.astype(np.float64, copy=False),
-		)
-	)
-
-
-def safe_normalize_distribution(probs: np.ndarray) -> np.ndarray:
-	probs = np.asarray(probs, dtype=np.float64)
-	if probs.size == 0:
-		return probs
-	probs = np.nan_to_num(probs, nan=0.0, posinf=0.0, neginf=0.0)
-	probs = np.clip(probs, a_min=0.0, a_max=None)
-	total = probs.sum()
-	if not np.isfinite(total) or total <= 0:
-		return np.full(probs.shape, 1.0 / probs.size, dtype=np.float64)
-	return probs / total
-
-
-def safe_jsd_similarity(pred_probs: np.ndarray, gold_probs: np.ndarray) -> float:
-	pred_probs = safe_normalize_distribution(pred_probs)
-	gold_probs = safe_normalize_distribution(gold_probs)
-	js_distance = distance.jensenshannon(gold_probs, pred_probs)
-	if not np.isfinite(js_distance):
-		return 0.0
-	return float(1.0 - js_distance)
-
-
+#================================评估函数================================
 def compute_metrics(
 	predictions: List[np.ndarray],
 	labels: List[np.ndarray],
@@ -262,14 +228,12 @@ def compute_metrics(
 	jsd_by_num_options = defaultdict(list)
 
 	for pred, label, num_options in zip(predictions, labels, num_options_list):
-		pred_probs = safe_normalize_distribution(pred[:num_options])
-		gold_probs = safe_normalize_distribution(label[:num_options])
 
-		jsd = safe_jsd_similarity(pred_probs, gold_probs)
+		jsd = compute_jsd_score(pred[:num_options], label[:num_options])
 		jsd_scores.append(jsd)
 		jsd_by_num_options[num_options].append(jsd)
 
-		emd_scores.append(compute_weighted_emd(pred_probs, gold_probs))
+		emd_scores.append(compute_emd_score(pred[:num_options], label[:num_options]))
 
 	metrics = {
 		'jsd': float(np.mean(jsd_scores)),

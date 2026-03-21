@@ -7,7 +7,7 @@ PROJECT_DIR="/home/dev/deberta/train"
 
 FULL_RESULTS_DIR="${FULL_RESULTS_DIR:-/home/dev/deberta/out/full}"
 LORA_RESULTS_DIR="${LORA_RESULTS_DIR:-/home/dev/deberta/out/lora}"
-OUTPUT_XLSX="${OUTPUT_XLSX:-/home/dev/deberta/out/results313.xlsx}"
+OUTPUT_XLSX="${OUTPUT_XLSX:-/home/dev/deberta/out/results317.xlsx}"
 
 FULL_SHEET_NAME="${FULL_SHEET_NAME:-full_results}"
 LORA_SHEET_NAME="${LORA_SHEET_NAME:-lora_results}"

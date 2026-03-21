@@ -5,7 +5,7 @@ from typing import Dict, List
 import torch
 import torch.nn as nn
 
-
+from utils.myutils import compute_jsd_score, normalize_distribution, compute_emd_score
 
 
 def load_encoder_from_full_checkpoint(model: nn.Module, checkpoint_dir: str, logger: logging.Logger):
@@ -78,11 +78,6 @@ def print_training_examples(dataloader, num_examples: int, logger: logging.Logge
 
 
 def print_prediction_examples(examples: List[Dict], logger: logging.Logger):
-    if __package__:
-        from .model import compute_weighted_emd, safe_jsd_similarity, safe_normalize_distribution
-    else:
-        from model import compute_weighted_emd, safe_jsd_similarity, safe_normalize_distribution
-
     logger.info("=" * 50)
     logger.info("预测结果示例 (细粒度选项预测):")
     logger.info("=" * 50)
@@ -102,14 +97,14 @@ def print_prediction_examples(examples: List[Dict], logger: logging.Logger):
         logger.info(f"问题: {question_text[:200]}...")
         logger.info("真实分布 vs 预测分布:")
 
-        pred_valid = safe_normalize_distribution(pred[:n_opts])
-        label_valid = safe_normalize_distribution(label[:n_opts])
+        pred_valid = normalize_distribution(pred[:n_opts])
+        label_valid = normalize_distribution(label[:n_opts])
 
         for j in range(n_opts):
             opt_letter = idx_to_option[j]
             logger.info(f"  ({opt_letter}) {option_texts[j]}")
             logger.info(f"  ({opt_letter}): 真实={label_valid[j] * 100:.2f}%, 预测={pred_valid[j] * 100:.2f}%")
 
-        jsd = safe_jsd_similarity(pred_valid, label_valid)
-        emd = compute_weighted_emd(pred_valid, label_valid)
+        jsd = compute_jsd_score(pred_valid, label_valid)
+        emd = compute_emd_score(pred_valid, label_valid)
         logger.info(f"JSD得分: {jsd:.4f}, EMD: {emd:.4f}")

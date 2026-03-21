@@ -23,9 +23,9 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from scipy.spatial import distance
-from scipy.stats import wasserstein_distance
 from transformers import AutoModelForMultipleChoice
+
+from utils.myutils import compute_jsd_score, compute_emd_score, normalize_distribution
 
 
 #================================模型头定义================================
@@ -206,79 +206,6 @@ class DistributionLoss(nn.Module):
 
 
 #================================评估函数================================
-def safe_normalize_distribution(probs: np.ndarray) -> np.ndarray:
-    """
-    安全地把任意数组转换为合法概率分布。
-
-    处理策略：
-    1. 转为 float64，提升评估阶段数值稳定性；
-    2. 把 NaN / ±Inf 变为 0；
-    3. 把负值截断到 0；
-    4. 如果总和无效或 <= 0，则退化为均匀分布；
-    5. 否则做标准归一化。
-
-    这样做的目的是：评估阶段尽量不要因为个别异常值直接崩溃。
-    """
-    probs = np.asarray(probs, dtype=np.float64)
-    if probs.size == 0:
-        return probs
-    probs = np.nan_to_num(probs, nan=0.0, posinf=0.0, neginf=0.0)
-    probs = np.clip(probs, a_min=0.0, a_max=None)
-    total = probs.sum()
-    if not np.isfinite(total) or total <= 0:
-        return np.full(probs.shape, 1.0 / probs.size, dtype=np.float64)
-    return probs / total
-
-
-def safe_jsd_similarity(pred_probs: np.ndarray, gold_probs: np.ndarray) -> float:
-    """
-    计算 JSD 相似度分数。
-
-    `scipy.spatial.distance.jensenshannon` 返回的是“距离”，值越小越相似；
-    这里转成 `1 - distance`，得到“分数”，值越大表示越相似。
-    """
-    pred_probs = safe_normalize_distribution(pred_probs)
-    gold_probs = safe_normalize_distribution(gold_probs)
-    js_distance = distance.jensenshannon(gold_probs, pred_probs)
-    if not np.isfinite(js_distance):
-        return 0.0
-    return float(1.0 - js_distance)
-
-
-def compute_weighted_emd(pred_probs: np.ndarray, gold_probs: np.ndarray) -> float:
-    """
-    计算加权 EMD（Earth Mover's Distance）。
-
-    这里的关键点是：
-    - 不能把概率数组本身直接当作样本值传给 `wasserstein_distance`；
-    - 正确做法是把“类别索引”看作离散 support，例如 [0, 1, 2, ...]；
-    - 再把预测分布、真实分布分别作为这些位置上的权重。
-
-    这样得到的距离才表示：
-    “要把预测分布搬运成真实分布，需要跨类别索引移动多少质量”。
-    """
-    pred_probs = safe_normalize_distribution(pred_probs)
-    gold_probs = safe_normalize_distribution(gold_probs)
-    if pred_probs.size == 0:
-        return 0.0
-
-    # support 表示离散类别的位置索引：第 0 类、第 1 类、第 2 类……
-    support = np.arange(len(pred_probs), dtype=np.float64)
-
-    # 这里做 cast 只是为了兼容编辑器/类型检查器对 SciPy 签名的保守推断；
-    # 运行时依然传入的是 ndarray。
-    support_values = cast(Any, support)
-    pred_weights = cast(Any, pred_probs.astype(np.float64, copy=False))
-    gold_weights = cast(Any, gold_probs.astype(np.float64, copy=False))
-    return float(
-        wasserstein_distance(
-            u_values=support_values,
-            v_values=support_values,
-            u_weights=pred_weights,
-            v_weights=gold_weights,
-        )
-    )
-
 
 def compute_metrics(
     predictions: List[np.ndarray],
@@ -304,14 +231,11 @@ def compute_metrics(
 
     for pred, label, num_classes in zip(predictions, labels, actual_num_classes_list):
         # 只截取当前样本真实存在的类别部分，再做安全归一化。
-        pred_probs = safe_normalize_distribution(pred[:num_classes])
-        gold_probs = safe_normalize_distribution(label[:num_classes])
-
-        jsd = safe_jsd_similarity(pred_probs, gold_probs)
+        jsd = compute_jsd_score(pred[:num_classes], label[:num_classes])
         jsd_scores.append(jsd)
         jsd_by_num_classes[num_classes].append(jsd)
 
-        emd = compute_weighted_emd(pred_probs, gold_probs)
+        emd = compute_emd_score(pred[:num_classes], label[:num_classes])
         if np.isfinite(emd):
             emd_scores.append(emd)
 
@@ -408,8 +332,8 @@ def print_prediction_examples(examples: List[Dict], logger: logging.Logger):
         logger.info(f"粗粒度分类: {item['new_point']}")
 
         # 预测值和标签值都只取有效类别部分，再做安全归一化，保证示例日志与聚合评估口径一致。
-        pred_norm = safe_normalize_distribution(pred[:num_classes])
-        label_norm = safe_normalize_distribution(label[:num_classes])
+        pred_norm = normalize_distribution(pred[:num_classes])
+        label_norm = normalize_distribution(label[:num_classes])
 
         logger.info("真实分布 vs 预测分布:")
         for j in range(num_classes):
@@ -417,6 +341,6 @@ def print_prediction_examples(examples: List[Dict], logger: logging.Logger):
             logger.info(f"  {class_name}: 真实={label_norm[j]:.4f}, 预测={pred_norm[j]:.4f}")
 
         # JSD 反映“整体分布形状是否接近”，EMD 反映“质量在类别轴上需要移动多远”。
-        jsd = safe_jsd_similarity(pred_norm, label_norm)
-        emd = compute_weighted_emd(pred_norm, label_norm)
+        jsd = compute_jsd_score(pred_norm, label_norm)
+        emd = compute_emd_score(pred_norm, label_norm)
         logger.info(f"JSD得分: {jsd:.4f}, EMD: {emd:.4f}")

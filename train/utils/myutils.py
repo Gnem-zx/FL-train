@@ -9,7 +9,8 @@ from typing import Dict, List
 
 import numpy as np
 import torch
-
+from scipy.spatial import distance
+from scipy.stats import wasserstein_distance
 
 
 def set_seed(seed: int):
@@ -155,3 +156,38 @@ def analyze_class_distribution(data: List[Dict], split_name: str, logger: loggin
         count = class_num_counts[num_classes]
         percentage = count / total * 100
         logger.info(f"  {num_classes}类: {count}个样本 ({percentage:.2f}%)")
+
+def normalize_distribution(probs: np.ndarray) -> np.ndarray:
+    # 转成 numpy 数组
+    probs = np.asarray(probs, dtype=np.float64)
+    # 处理 NaN 和 Inf
+    probs = np.nan_to_num(probs, nan=0.0, posinf=0.0, neginf=0.0)
+    # 去掉负数
+    probs = np.clip(probs, a_min=0.0, a_max=None)
+    # 计算总和
+    total = probs.sum()
+    if not np.isfinite(total) or total <= 0.0: # 异常情况处理:负数或全为0
+        if probs.size == 0:
+            return probs
+        return np.full(probs.shape, 1.0 / probs.size, dtype=np.float64)
+    return probs / total # 正常归一化
+
+def compute_jsd_score(pred_probs: np.ndarray, gold_probs: np.ndarray) -> float:
+    """计算 1-jsd 分数"""
+    pred_probs = normalize_distribution(pred_probs)
+    gold_probs = normalize_distribution(gold_probs)
+    js_distance = distance.jensenshannon(gold_probs, pred_probs)
+    if not np.isfinite(js_distance):
+        return 0.0
+    return float(1.0 - js_distance)
+
+
+def compute_emd_score(pred_probs: np.ndarray, gold_probs: np.ndarray) -> float:
+    """计算 emd 分数"""
+    pred_probs = normalize_distribution(pred_probs)
+    gold_probs = normalize_distribution(gold_probs)
+    return float(
+        wasserstein_distance(
+            pred_probs , gold_probs
+        )
+    )

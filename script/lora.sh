@@ -6,13 +6,52 @@
 # 3. 要求 u 只能从 0~7 中取，且每个 u 只能使用一次
 # 4. 因此最多只能并发 8 个任务
 
-# =========================
-# 🔥 强制设置 UTF-8 编码（新增：保证日志为 UTF-8）
-# =========================
-export LANG=zh_CN.UTF-8
-export LC_ALL=zh_CN.UTF-8
+# ./lora.sh  --loss jsd && ./lora.sh  --loss kl_mse && ./lora.sh  --loss cross_entropy
 
 set -euo pipefail
+
+# =========================
+# 参数解析
+# =========================
+LOSS_FUNC=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --loss)
+      LOSS_FUNC="$2"
+      shift 2
+      ;;
+    *)
+      echo "未知参数: $1" >&2
+      echo "用法: bash full.sh --loss {jsd|kl_mse|cross_entropy}" >&2
+      exit 1
+      ;;
+  esac
+done
+
+# 校验 --loss 是否提供
+if [[ -z "$LOSS_FUNC" ]]; then
+  echo "错误：必须指定 --loss 参数" >&2
+  echo "用法: bash full.sh --loss {jsd|kl_mse|cross_entropy}" >&2
+  exit 1
+fi
+
+# 校验 --loss 是否合法
+VALID_LOSSES=("jsd" "kl_mse" "cross_entropy")
+LOSS_VALID=false
+for valid in "${VALID_LOSSES[@]}"; do
+  if [[ "$LOSS_FUNC" == "$valid" ]]; then
+    LOSS_VALID=true
+    break
+  fi
+done
+
+if [[ "$LOSS_VALID" == false ]]; then
+  echo "错误：--loss 只能是 {jsd, kl_mse, cross_entropy}，当前值为: '$LOSS_FUNC'" >&2
+  exit 1
+fi
+
+echo "使用损失函数: $LOSS_FUNC"
 
 # =========================
 # 基础配置
@@ -22,10 +61,30 @@ PYTHON_BIN="${PYTHON_BIN:-python}"
 ENV_PATH="/home/dev/env"
 
 # 指定学习率范围：1e-6 至于9e-5，21个
-LEARNING_RATES=(1e-6 2e-6 3e-6 4e-6 5e-6 6e-6 7e-6 8e-6
-                9e-6 1e-5  1.5e-5 2e-5 2.5e-5  3e-5 3.5e-5  4e-5
-                5e-5 6e-5 7e-5 8e-5 9e-5 )
-#LEARNING_RATES=(1e-6 2e-6  )
+LEARNING_RATES=(
+    1e-6    # 极小值下限，微调敏感模型 (Howard & Ruder, 2018 ULMFiT)
+    2e-6
+    3e-6    # RLHF / instruction tuning 常用 (Ouyang et al., 2022 InstructGPT)
+    4e-6
+    5e-6    # 大模型 fine-tuning 保守值 (Touvron et al., 2023 LLaMA)
+    7e-6
+    8e-6    # 过渡值，覆盖 5e-6 到 1e-5 区间
+    1e-5    # BERT/GPT fine-tuning 下限 (Devlin et al., 2019)
+    2e-5    # BERT fine-tuning 推荐值 (Devlin et al., 2019)
+    3e-5    # Transformers fine-tuning 常用 (Devlin et al., 2019)
+    4e-5
+    5e-5    # GPT-3 fine-tuning 常用 (Brown et al., 2020)
+    7e-5
+    8e-5    # 过渡值，覆盖 5e-5 到 1e-4 区间
+    1e-4    # Adam 保守值，ViT fine-tuning (Dosovitskiy et al., 2021)
+    2e-4    # 过渡值，LoRA 训练常用 (Hu et al., 2022)
+    3e-4    # Adam 默认推荐值 (Kingma & Ba, 2015)
+    4e-4
+    5e-4    # CNN 训练常用 (Simonyan et al., 2015 VGG)
+    7e-4
+    8e-4    # 过渡值，覆盖 5e-4 到 1e-3 区间
+    1e-3    # SGD/Adam 通用推荐 (LeCun et al., 1998)
+)
 
 # 默认 GPU 候选编号：同一时刻每个 u 只能被一个任务占用
 U_CANDIDATES=(  1 2 3 4 5 6 7 )
@@ -100,7 +159,7 @@ launch_one_job() {
   (
     set -euo pipefail
     cd /home/dev/deberta/train
-    "$PYTHON_BIN" -m lora.lora_train --lr "$lr" --u "$u" >"$log_file" 2>&1
+    "$PYTHON_BIN" -m lora.lora_train --lr "$lr" --u "$u" --loss "$LOSS_FUNC" >"$log_file" 2>&1
   ) &
 
   ACTIVE_PIDS+=("$!")

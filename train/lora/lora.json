@@ -1,10 +1,10 @@
 {
-    "base_model_path": "/home/dev/deberta/out/full/cross_entropy/full_train_20260312_141926/best_model",
+    "base_model_path": "/home/dev/deberta/out/full/jsd/full_train_20260318_113952/best_model",
 
     "train_data_path": "/home/dev/deberta/data/checked/new-train.json",
     "valid_data_path": "/home/dev/deberta/data/checked/new-valid.json",
     "test_data_path": "/home/dev/deberta/data/checked/new-test.json",
-    "output_dir": "/home/dev/deberta/out/lora/cross_entropy",
+    "output_dir": "/home/dev/deberta/out/lora/base-full-jsd/cross_entropy",
 
     "loss_type": "cross_entropy",
     "learning_rate": 3e-05,
@@ -32,5 +32,8 @@
     "print_train_examples": 0,
     "print_predict_examples": 2,
     "logging_steps": 20,
-    "save_steps": 100
+    "save_steps": 100,
+    "tb_enable": true,
+    "tb_log_subdir": "tb",
+    "plot_after_train": true
 }

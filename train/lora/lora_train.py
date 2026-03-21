@@ -13,11 +13,15 @@ import json
 import argparse
 import logging
 from datetime import datetime
-from typing import Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
+try:
+    from torch.utils.tensorboard import SummaryWriter
+except ImportError:  # pragma: no cover
+    SummaryWriter = None
 from transformers import (
     AutoTokenizer,
     get_linear_schedule_with_warmup,
@@ -49,6 +53,47 @@ from utils.myutils import   (
     setup_logger, # 设置日志记录器
 )
 
+
+def save_training_visualization(
+    history: List[Dict[str, float]],
+    output_dir: str,
+    logger: logging.Logger,
+    save_loss_curve: bool = True,
+) -> None:
+    """保存训练历史，并在可用时导出静态 loss 曲线。"""
+    history_path = os.path.join(output_dir, "history.json")
+    with open(history_path, "w", encoding="utf-8") as f:
+        json.dump(history, f, indent=2, ensure_ascii=False)
+    logger.info(f"训练曲线数据已保存至: {history_path}")
+
+    if not history or not save_loss_curve:
+        return
+
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError:
+        logger.warning("未安装 matplotlib，跳过静态曲线导出（可使用 TensorBoard 查看实时曲线）")
+        return
+
+    epochs = [int(item["epoch"]) for item in history]
+    train_losses = [float(item["train_loss"]) for item in history]
+    valid_losses = [float(item["valid_loss"]) for item in history]
+
+    plt.figure(figsize=(8, 5))
+    plt.plot(epochs, train_losses, marker="o", label="train_loss")
+    plt.plot(epochs, valid_losses, marker="s", label="valid_loss")
+    plt.xlabel("Epoch")
+    plt.ylabel("Loss")
+    plt.title("LoRA Training/Validation Loss Curve")
+    plt.grid(True, linestyle="--", alpha=0.4)
+    plt.legend()
+    plt.tight_layout()
+
+    loss_plot_path = os.path.join(output_dir, "loss_curve.png")
+    plt.savefig(loss_plot_path, dpi=200)
+    plt.close()
+    logger.info(f"静态 loss 曲线已保存至: {loss_plot_path}")
+
 # ==================== 训练和评估函数 ====================
 
 def train_epoch(
@@ -60,8 +105,10 @@ def train_epoch(
     device: torch.device,
     logger: logging.Logger,
     logging_steps: int,
-    max_grad_norm: float
-) -> float:
+    max_grad_norm: float,
+    writer: Optional[Any] = None,
+    global_step: int = 0,
+) -> Tuple[float, int]:
     """
     训练一个epoch
     
@@ -136,6 +183,15 @@ def train_epoch(
         optimizer.zero_grad(set_to_none=True)
         if hasattr(model, 'stabilize_temperature_'):
             model.stabilize_temperature_()
+
+        global_step += 1
+        if writer is not None:
+            current_lrs = scheduler.get_last_lr()
+            writer.add_scalar("train/loss_step", loss.item(), global_step)
+            if len(current_lrs) > 0:
+                writer.add_scalar("train/lr_lora", current_lrs[0], global_step)
+            if len(current_lrs) > 1:
+                writer.add_scalar("train/lr_head", current_lrs[1], global_step)
         
         total_loss += loss.item()
         num_steps += 1
@@ -152,7 +208,7 @@ def train_epoch(
     if num_steps == 0:
         raise RuntimeError('当前epoch所有batch都产生了非有限loss/梯度，训练已中止；请检查学习率、温度和数据分布')
     
-    return total_loss / num_steps
+    return total_loss / num_steps, global_step
 
 
 def evaluate(
@@ -241,6 +297,8 @@ def evaluate(
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CONFIG_PATH = os.path.join(BASE_DIR, "lora.json")
+SUPPORTED_LOSSES = ["jsd", "kl_mse", "cross_entropy"]
+DEFAULT_OUT_PATH = "/home/dev/deberta/out/lora/"
 
 def parse_args() -> argparse.Namespace:
     """解析命令行参数。"""
@@ -256,6 +314,20 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument("--u", type=int, default=1, help="使用的 GPU 编号，默认值为 1")
+    parser.add_argument(
+        "--loss",
+        type=str,
+        default="jsd",
+        choices=SUPPORTED_LOSSES,
+        metavar="LOSS",
+        help=(
+            "覆盖配置文件中的损失函数。"
+            f"可选: {{{', '.join(SUPPORTED_LOSSES)}}}。"
+            "默认: jsd。"
+        ),
+    )
+    parser.add_argument("--epochs", type=int, default=10, help="覆盖配置文件中的训练轮次，默认10")
+
     return parser.parse_args()
 
 
@@ -283,6 +355,14 @@ def resolve_config(args: argparse.Namespace) -> Tuple[Dict, str]:
         config["lora_learning_rate"] = args.lr
         config["classifier_lr_multiplier"] = classifier_multiplier
         config["classifier_learning_rate"] = args.lr * classifier_multiplier
+
+    if args.loss is not None:
+        config["loss_type"] = args.loss
+        config["output_dir"] = DEFAULT_OUT_PATH + args.loss
+
+    if args.epochs is not None:
+        config["num_epochs"] = args.epochs
+
 
     return config, config_path
 
@@ -328,6 +408,18 @@ def main():
             config["classifier_learning_rate"],
         )
     logger.info(f"配置内容: {json.dumps(config, indent=2, ensure_ascii=False)}")
+
+    writer = None
+    tb_enable = bool(config.get("tb_enable", True))
+    tb_log_subdir = config.get("tb_log_subdir", "tb")
+    tb_log_dir = os.path.join(output_dir, tb_log_subdir)
+    if tb_enable and SummaryWriter is not None:
+        writer = SummaryWriter(log_dir=tb_log_dir)
+        logger.info(f"TensorBoard 日志目录: {tb_log_dir}")
+    elif tb_enable:
+        logger.warning("未安装 tensorboard，跳过实时可视化日志写入")
+    else:
+        logger.info("已关闭 TensorBoard 日志写入（tb_enable=false）")
     
     # 保存配置到输出目录
     config_save_path = os.path.join(output_dir, "config.json")
@@ -517,6 +609,8 @@ def main():
     
     best_jsd = 0.0
     best_epoch = 0
+    global_step = 0
+    history: List[Dict[str, float]] = []
     
     for epoch in range(config['num_epochs']):
         logger.info(f"\n{'='*50}")
@@ -524,9 +618,10 @@ def main():
         logger.info(f"{'='*50}")
         
         # 训练
-        train_loss = train_epoch(
+        train_loss, global_step = train_epoch(
             model, train_loader, optimizer, scheduler, criterion,
-            device, logger, config['logging_steps'], config['max_grad_norm']
+            device, logger, config['logging_steps'], config['max_grad_norm'],
+            writer=writer, global_step=global_step,
         )
         logger.info(f"训练损失: {train_loss:.4f}")
         logger.info(f"当前可学习温度: {model.get_temperature_value():.4f}")
@@ -538,6 +633,23 @@ def main():
         logger.info(f"验证损失: {valid_loss:.4f}")
         logger.info(f"验证JSD: {valid_metrics['jsd']:.4f} (±{valid_metrics['jsd_std']:.4f})")
         logger.info(f"验证EMD: {valid_metrics['emd']:.4f} (±{valid_metrics['emd_std']:.4f})")
+
+        if writer is not None:
+            writer.add_scalar("epoch/train_loss", train_loss, epoch + 1)
+            writer.add_scalar("epoch/valid_loss", valid_loss, epoch + 1)
+            writer.add_scalar("epoch/valid_jsd", valid_metrics["jsd"], epoch + 1)
+            writer.add_scalar("epoch/valid_emd", valid_metrics["emd"], epoch + 1)
+
+        history.append(
+            {
+                "epoch": epoch + 1,
+                "global_step": global_step,
+                "train_loss": float(train_loss),
+                "valid_loss": float(valid_loss),
+                "valid_jsd": float(valid_metrics["jsd"]),
+                "valid_emd": float(valid_metrics["emd"]),
+            }
+        )
         
         # 打印按选项数的详细指标
         for key in sorted(valid_metrics.keys()):
@@ -684,6 +796,15 @@ def main():
     results_path = os.path.join(output_dir, "results.json")
     with open(results_path, 'w', encoding='utf-8') as f:
         json.dump(results, f, indent=2, ensure_ascii=False)
+
+    save_training_visualization(
+        history,
+        output_dir,
+        logger,
+        save_loss_curve=bool(config.get("plot_after_train", True)),
+    )
+    if writer is not None:
+        writer.close()
     
     logger.info(f"\nLoRA微调训练完成！")
     logger.info(f"最佳验证JSD: {best_jsd:.4f} (Epoch {best_epoch})")

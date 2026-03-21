@@ -1,8 +1,7 @@
 *.pub
 
 
-out/full/
-out/lora/
+out/
 
 
 # Python cache
