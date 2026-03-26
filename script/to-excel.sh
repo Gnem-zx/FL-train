@@ -5,11 +5,11 @@ set -euo pipefail
 ENV_PATH="/home/dev/env"
 PROJECT_DIR="/home/dev/deberta/train"
 
-FULL_RESULTS_DIR="${FULL_RESULTS_DIR:-/home/dev/deberta/out/full}"
-LORA_RESULTS_DIR="${LORA_RESULTS_DIR:-/home/dev/deberta/out/lora}"
-OUTPUT_XLSX="${OUTPUT_XLSX:-/home/dev/deberta/out/results317.xlsx}"
+FULL_RESULTS_DIR="${FULL_RESULTS_DIR:-/home/dev/deberta/out/full-model-diff}"
+LORA_RESULTS_DIR="${LORA_RESULTS_DIR:-/home/dev/deberta/out/lora/base-full-jsdz}"
+OUTPUT_XLSX="${OUTPUT_XLSX:-/home/dev/deberta/out/full-model-diff/full-model-diff.xlsx}"
 
-FULL_SHEET_NAME="${FULL_SHEET_NAME:-full_results}"
+FULL_SHEET_NAME="${FULL_SHEET_NAME:-full-model-diff}"
 LORA_SHEET_NAME="${LORA_SHEET_NAME:-lora_results}"
 
 PYTHON_BIN="${PYTHON_BIN:-python}"

@@ -12,6 +12,7 @@ import os
 import json
 import argparse
 import logging
+import math
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -106,6 +107,9 @@ def train_epoch(
     logger: logging.Logger,
     logging_steps: int,
     max_grad_norm: float,
+    gradient_accumulation_steps: int = 1,
+    use_fp16: bool = False,
+    scaler: Optional[torch.cuda.amp.GradScaler] = None,
     writer: Optional[Any] = None,
     global_step: int = 0,
 ) -> Tuple[float, int]:
@@ -127,6 +131,7 @@ def train_epoch(
         平均训练损失
     """
     model.train()
+    amp_enabled = use_fp16 and device.type == "cuda"
     total_loss = 0.0
     num_steps = 0
     skipped_steps = 0
@@ -146,10 +151,10 @@ def train_epoch(
             token_type_ids = token_type_ids.to(device)
         
         # 前向传播
-        pred_probs = model(input_ids, attention_mask, token_type_ids, num_options)
-        
-        # 计算损失
-        loss = criterion(pred_probs, labels, num_options)
+        with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=amp_enabled):
+            pred_probs = model(input_ids, attention_mask, token_type_ids, num_options)
+            # 计算损失
+            loss = criterion(pred_probs, labels, num_options)
 
         if not torch.isfinite(loss):
             skipped_steps += 1
@@ -160,44 +165,59 @@ def train_epoch(
                 f"跳过非有限loss的batch: step={step + 1}, loss={loss.detach().cpu().item()}, temperature={model.get_temperature_value():.4f}"
             )
             continue
+
+        loss_value = float(loss.detach().cpu().item())
+        loss = loss / gradient_accumulation_steps
         
         # 反向传播
-        loss.backward()
-        
-        # 梯度裁剪
-        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+        if scaler is not None and amp_enabled:
+            scaler.scale(loss).backward()
+        else:
+            loss.backward()
 
-        if not torch.isfinite(grad_norm):
-            skipped_steps += 1
+        should_step = ((step + 1) % gradient_accumulation_steps == 0) or ((step + 1) == len(dataloader))
+        if should_step:
+            if scaler is not None and amp_enabled:
+                scaler.unscale_(optimizer)
+
+            # 梯度裁剪
+            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
+
+            if not torch.isfinite(grad_norm):
+                skipped_steps += 1
+                optimizer.zero_grad(set_to_none=True)
+                if hasattr(model, 'stabilize_temperature_'):
+                    model.stabilize_temperature_()
+                logger.warning(
+                    f"跳过非有限梯度的batch: step={step + 1}, grad_norm={float(grad_norm.detach().cpu())}, temperature={model.get_temperature_value():.4f}"
+                )
+                continue
+
+            # 更新参数
+            if scaler is not None and amp_enabled:
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                optimizer.step()
+            scheduler.step()
             optimizer.zero_grad(set_to_none=True)
             if hasattr(model, 'stabilize_temperature_'):
                 model.stabilize_temperature_()
-            logger.warning(
-                f"跳过非有限梯度的batch: step={step + 1}, grad_norm={float(grad_norm.detach().cpu())}, temperature={model.get_temperature_value():.4f}"
-            )
-            continue
-        
-        # 更新参数
-        optimizer.step()
-        scheduler.step()
-        optimizer.zero_grad(set_to_none=True)
-        if hasattr(model, 'stabilize_temperature_'):
-            model.stabilize_temperature_()
 
-        global_step += 1
-        if writer is not None:
-            current_lrs = scheduler.get_last_lr()
-            writer.add_scalar("train/loss_step", loss.item(), global_step)
-            if len(current_lrs) > 0:
-                writer.add_scalar("train/lr_lora", current_lrs[0], global_step)
-            if len(current_lrs) > 1:
-                writer.add_scalar("train/lr_head", current_lrs[1], global_step)
+            global_step += 1
+            if writer is not None:
+                current_lrs = scheduler.get_last_lr()
+                writer.add_scalar("train/loss_step", loss_value, global_step)
+                if len(current_lrs) > 0:
+                    writer.add_scalar("train/lr_lora", current_lrs[0], global_step)
+                if len(current_lrs) > 1:
+                    writer.add_scalar("train/lr_head", current_lrs[1], global_step)
         
-        total_loss += loss.item()
+        total_loss += loss_value
         num_steps += 1
         
         # 更新进度条
-        progress_bar.set_postfix({'loss': f'{loss.item():.4f}'})
+        progress_bar.set_postfix({'loss': f'{loss_value:.4f}'})
         
         # 定期打印日志
         if (step + 1) % logging_steps == 0:
@@ -217,7 +237,8 @@ def evaluate(
     criterion: nn.Module,
     device: torch.device,
     logger: logging.Logger,
-    print_examples: int = 0
+    print_examples: int = 0,
+    use_fp16: bool = False,
 ) -> Tuple[float, Dict[str, float], List[Dict]]:
     """
     评估模型
@@ -234,6 +255,7 @@ def evaluate(
         平均损失、评估指标字典、预测示例列表
     """
     model.eval()
+    amp_enabled = use_fp16 and device.type == "cuda"
     total_loss = 0.0
     num_steps = 0
     
@@ -257,13 +279,15 @@ def evaluate(
                 token_type_ids = token_type_ids.to(device)
             
             # 前向传播
-            pred_probs = model(input_ids, attention_mask, token_type_ids, num_options)
+            with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=amp_enabled):
+                pred_probs = model(input_ids, attention_mask, token_type_ids, num_options)
             if not torch.isfinite(pred_probs).all():
                 logger.warning("评估阶段检测到非有限预测概率，已回退为有限值继续计算")
                 pred_probs = torch.nan_to_num(pred_probs, nan=0.0, posinf=1.0, neginf=0.0)
             
             # 计算损失
-            loss = criterion(pred_probs, labels, num_options)
+            with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=amp_enabled):
+                loss = criterion(pred_probs, labels, num_options)
             if not torch.isfinite(loss):
                 logger.warning("评估阶段检测到非有限loss，该batch损失按0处理继续执行")
                 loss = torch.zeros((), device=device)
@@ -298,7 +322,7 @@ def evaluate(
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CONFIG_PATH = os.path.join(BASE_DIR, "lora.json")
 SUPPORTED_LOSSES = ["jsd", "kl_mse", "cross_entropy"]
-DEFAULT_OUT_PATH = "/home/dev/deberta/out/lora/"
+
 
 def parse_args() -> argparse.Namespace:
     """解析命令行参数。"""
@@ -326,7 +350,7 @@ def parse_args() -> argparse.Namespace:
             "默认: jsd。"
         ),
     )
-    parser.add_argument("--epochs", type=int, default=10, help="覆盖配置文件中的训练轮次，默认10")
+    parser.add_argument("--epochs", type=int, default=12, help="覆盖配置文件中的训练轮次，默认12")
 
     return parser.parse_args()
 
@@ -358,7 +382,7 @@ def resolve_config(args: argparse.Namespace) -> Tuple[Dict, str]:
 
     if args.loss is not None:
         config["loss_type"] = args.loss
-        config["output_dir"] = DEFAULT_OUT_PATH + args.loss
+        config["output_dir"] = config["output_dir"] + "/" + args.loss
 
     if args.epochs is not None:
         config["num_epochs"] = args.epochs
@@ -442,6 +466,15 @@ def main():
     if torch.cuda.is_available():
         logger.info(f"GPU: {torch.cuda.get_device_name(0)}")
         logger.info(f"GPU内存: {torch.cuda.get_device_properties(0).total_memory / 1024**3:.2f} GB")
+
+    gradient_accumulation_steps = max(1, int(config.get('gradient_accumulation_steps', 1)))
+    use_fp16 = bool(config.get('fp16', False)) and device.type == 'cuda'
+    if bool(config.get('fp16', False)) and device.type != 'cuda':
+        logger.warning('当前设备不是CUDA，fp16已自动禁用')
+    scaler = torch.cuda.amp.GradScaler(enabled=use_fp16)
+    logger.info(f"梯度累积步数: {gradient_accumulation_steps}")
+    logger.info(f"混合精度(fp16): {use_fp16}")
+    logger.info(f"梯度检查点: {bool(config.get('gradient_checkpointing', False))}")
     
     # ==================== 加载数据 ====================
     logger.info("加载数据集...")
@@ -494,6 +527,9 @@ def main():
     # 应用LoRA
     logger.info("应用LoRA...")
     model = apply_lora(model, config, logger)
+
+    if bool(config.get('gradient_checkpointing', False)):
+        model.enable_gradient_checkpointing(logger)
     
     model.to(device)
     
@@ -585,7 +621,8 @@ def main():
     logger.info(f"LoRA学习率: {lora_learning_rate:.2e}, 参数量: {sum(p.numel() for p in lora_params):,}")
     logger.info(f"分类头学习率: {classifier_learning_rate:.2e}, 参数量: {sum(p.numel() for p in head_params):,}, weight_decay: 0.0")
     
-    total_steps = len(train_loader) * config['num_epochs']
+    updates_per_epoch = math.ceil(len(train_loader) / gradient_accumulation_steps)
+    total_steps = updates_per_epoch * config['num_epochs']
     warmup_steps = int(total_steps * config['warmup_ratio'])
     
     scheduler = get_linear_schedule_with_warmup(
@@ -621,6 +658,9 @@ def main():
         train_loss, global_step = train_epoch(
             model, train_loader, optimizer, scheduler, criterion,
             device, logger, config['logging_steps'], config['max_grad_norm'],
+            gradient_accumulation_steps=gradient_accumulation_steps,
+            use_fp16=use_fp16,
+            scaler=scaler,
             writer=writer, global_step=global_step,
         )
         logger.info(f"训练损失: {train_loss:.4f}")
@@ -628,7 +668,8 @@ def main():
         
         # 验证
         valid_loss, valid_metrics, _ = evaluate(
-            model, valid_loader, criterion, device, logger
+            model, valid_loader, criterion, device, logger,
+            use_fp16=use_fp16,
         )
         logger.info(f"验证损失: {valid_loss:.4f}")
         logger.info(f"验证JSD: {valid_metrics['jsd']:.4f} (±{valid_metrics['jsd_std']:.4f})")
@@ -768,7 +809,8 @@ def main():
     # 测试评估
     test_loss, test_metrics, test_examples = evaluate(
         model_for_eval, test_loader, criterion, device, logger,
-        print_examples=config['print_predict_examples']
+        print_examples=config['print_predict_examples'],
+        use_fp16=use_fp16,
     )
     
     logger.info(f"测试损失: {test_loss:.4f}")

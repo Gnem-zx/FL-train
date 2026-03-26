@@ -2,7 +2,7 @@
 
 
 out/
-
+*.tar
 
 # Python cache
 __pycache__/

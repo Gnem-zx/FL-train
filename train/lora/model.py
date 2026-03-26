@@ -78,6 +78,29 @@ class FineGrainedDistributionModel(nn.Module):
 	def get_temperature_value(self) -> float:
 		return float(self.temperature.detach().cpu().item())
 
+	def enable_gradient_checkpointing(self, logger=None) -> bool:
+		"""启用encoder梯度检查点，降低显存峰值。"""
+		enabled = False
+		if hasattr(self.encoder, "gradient_checkpointing_enable"):
+			try:
+				self.encoder.gradient_checkpointing_enable(
+					gradient_checkpointing_kwargs={"use_reentrant": False}
+				)
+			except TypeError:
+				self.encoder.gradient_checkpointing_enable()
+			enabled = True
+
+		if hasattr(self.encoder, "enable_input_require_grads"):
+			self.encoder.enable_input_require_grads()
+
+		if logger is not None:
+			if enabled:
+				logger.info("已启用 gradient checkpointing")
+			else:
+				logger.warning("当前encoder不支持 gradient checkpointing，跳过")
+
+		return enabled
+
 	def forward(
 		self,
 		input_ids: torch.Tensor,
