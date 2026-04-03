@@ -17,13 +17,14 @@
 """
 
 import logging
+import inspect
 from typing import Any, Dict, List, Optional, Tuple, cast
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import AutoModelForMultipleChoice
+from transformers import AutoConfig, AutoModel, AutoModelForMultipleChoice, T5EncoderModel
 
 from utils.myutils import compute_jsd_score, compute_emd_score, normalize_distribution
 
@@ -31,31 +32,148 @@ from utils.myutils import compute_jsd_score, compute_emd_score, normalize_distri
 #================================模型头定义================================
 class DistributionPredictionModel(nn.Module):
     """
-    基于 AutoModelForMultipleChoice 的粗粒度分布预测模型。
+    粗粒度分布预测模型。
 
-    为什么这里使用 Multiple Choice 模型头：
+    默认使用 AutoModelForMultipleChoice（适配 DeBERTa/BERT 等）。
+    当 backbone 不支持 MultipleChoice（如 T5）时，自动切换到
+    "编码器 + 线性打分头" 的实现。
+
+    为什么这里可以统一成“按 choice 打分再 softmax”：
     - 对于每个样本，粗粒度类别可以看成若干个候选 choice；
     - 每个 choice 都由同一个问题文本 + 一个类别描述文本组成；
-    - Multiple Choice 天然适合对一组 choice 同时打分；
-    - 我们再把这些分数归一化为概率分布，而不是只取 argmax。
+    - 无论是 MultipleChoice 头还是编码器打分头，最终都输出每个 choice 的分数；
+    - 再在有效类别上 softmax 得到预测分布。
     """
 
     def __init__(self, model_name: str, num_classes: int = 3):
         super().__init__()
-        # 直接加载 Hugging Face 的多选模型。
-        # 这里的 `num_classes` 主要作为兼容字段保留，实际前向时会按照
-        # `choice_mask` 指定的有效类别数进行动态处理。
-        self.model = AutoModelForMultipleChoice.from_pretrained(model_name)
-        self.config = self.model.config
+        # `num_classes` 仅作为兼容字段保留，实际按 choice_mask 动态生效。
         self.num_classes = num_classes
+        self.config = AutoConfig.from_pretrained(model_name)
+
+        self.model: Optional[nn.Module] = None
+        self.encoder: Optional[nn.Module] = None
+        self.dropout: Optional[nn.Dropout] = None
+        self.classifier: Optional[nn.Linear] = None
+        self.backbone_type = ""
+        self.fallback_reason = ""
+        self._multiple_choice_accepts_token_type_ids = False
+        self._encoder_accepts_token_type_ids = False
+
+        # T5 不提供 MultipleChoice 头，直接走 encoder 打分分支。
+        if self.config.model_type == "t5":
+            self._init_encoder_scorer(model_name)
+        else:
+            try:
+                self.model = AutoModelForMultipleChoice.from_pretrained(model_name)
+                self.config = self.model.config
+                self.backbone_type = "multiple_choice"
+                self._multiple_choice_accepts_token_type_ids = (
+                    "token_type_ids" in inspect.signature(self.model.forward).parameters
+                )
+            except ValueError as exc:
+                self._init_encoder_scorer(model_name, fallback_reason=str(exc))
+
+    def _init_encoder_scorer(self, model_name: str, fallback_reason: str = ""):
+        if self.config.model_type == "t5":
+            self.encoder = T5EncoderModel.from_pretrained(model_name)
+        else:
+            self.encoder = AutoModel.from_pretrained(model_name)
+
+        self.config = self.encoder.config
+        self.backbone_type = "encoder_scorer"
+        self.fallback_reason = fallback_reason
+
+        hidden_size = cast(Optional[int], getattr(self.config, "hidden_size", None))
+        if hidden_size is None:
+            hidden_size = cast(Optional[int], getattr(self.config, "d_model", None))
+        if hidden_size is None:
+            raise ValueError("无法从模型配置中解析 hidden_size/d_model，无法构建打分头")
+
+        dropout_prob = float(
+            getattr(self.config, "hidden_dropout_prob", getattr(self.config, "dropout_rate", 0.1))
+        )
+        self.dropout = nn.Dropout(dropout_prob)
+        self.classifier = nn.Linear(hidden_size, 1)
+        self._encoder_accepts_token_type_ids = (
+            "token_type_ids" in inspect.signature(self.encoder.forward).parameters
+        )
 
     def enable_gradient_checkpointing(self):
         # 启用梯度检查点可以显著降低显存占用，代价是前向计算会在反向传播时重算一部分。
         # full_train.py 会按配置决定是否开启这一功能。
-        if hasattr(self.model, "gradient_checkpointing_enable"):
-            self.model.gradient_checkpointing_enable(
-                gradient_checkpointing_kwargs={"use_reentrant": False}
-            )
+        target_model = self.model if self.backbone_type == "multiple_choice" else self.encoder
+        if target_model is not None and hasattr(target_model, "gradient_checkpointing_enable"):
+            try:
+                target_model.gradient_checkpointing_enable(
+                    gradient_checkpointing_kwargs={"use_reentrant": False}
+                )
+            except TypeError:
+                target_model.gradient_checkpointing_enable()
+
+    def _apply_choice_mask_and_softmax(
+        self,
+        logits: torch.Tensor,
+        choice_mask: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        mask_fill_value = torch.finfo(logits.dtype).min
+        masked_logits = logits.masked_fill(choice_mask <= 0, mask_fill_value)
+        probs = F.softmax(masked_logits, dim=-1)
+        probs = probs * choice_mask
+        probs = probs / probs.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+        return logits, probs
+
+    def _forward_multiple_choice(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        choice_mask: torch.Tensor,
+        token_type_ids: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if self.model is None:
+            raise RuntimeError("multiple_choice 分支未正确初始化")
+
+        model_inputs = {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+        }
+        if token_type_ids is not None and self._multiple_choice_accepts_token_type_ids:
+            model_inputs["token_type_ids"] = token_type_ids
+
+        outputs = self.model(**model_inputs)
+        logits = outputs.logits
+        return self._apply_choice_mask_and_softmax(logits, choice_mask)
+
+    def _forward_encoder_scorer(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        choice_mask: torch.Tensor,
+        token_type_ids: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if self.encoder is None or self.classifier is None or self.dropout is None:
+            raise RuntimeError("encoder_scorer 分支未正确初始化")
+
+        batch_size, num_choices, seq_len = input_ids.shape
+        flat_input_ids = input_ids.view(batch_size * num_choices, seq_len)
+        flat_attention_mask = attention_mask.view(batch_size * num_choices, seq_len)
+
+        encoder_inputs: Dict[str, torch.Tensor] = {
+            "input_ids": flat_input_ids,
+            "attention_mask": flat_attention_mask,
+        }
+        if token_type_ids is not None and self._encoder_accepts_token_type_ids:
+            encoder_inputs["token_type_ids"] = token_type_ids.view(batch_size * num_choices, seq_len)
+
+        outputs = self.encoder(**encoder_inputs)
+        last_hidden = outputs.last_hidden_state
+
+        # 对不同 backbone 统一使用 attention-mask 下的均值池化，避免依赖 [CLS] 语义。
+        token_mask = flat_attention_mask.unsqueeze(-1).to(last_hidden.dtype)
+        pooled = (last_hidden * token_mask).sum(dim=1) / token_mask.sum(dim=1).clamp(min=1e-6)
+
+        logits = self.classifier(self.dropout(pooled)).view(batch_size, num_choices)
+        return self._apply_choice_mask_and_softmax(logits, choice_mask)
 
     def forward(
         self,
@@ -76,36 +194,19 @@ class DistributionPredictionModel(nn.Module):
         - logits: [batch_size, num_choices]
         - probs:  [batch_size, num_choices]，且只在有效类别上归一化为 1
         """
-        model_inputs = {
-            "input_ids": input_ids,
-            "attention_mask": attention_mask,
-        }
-        if token_type_ids is not None:
-            model_inputs["token_type_ids"] = token_type_ids
-
-        # Hugging Face 的 Multiple Choice 模型会为每个 choice 产生一个分数。
-        outputs = self.model(**model_inputs)
-        logits = outputs.logits
-
-        # `choice_mask` 来自 collator：
-        # - 有效类别位置为 1
-        # - padding 出来的伪类别位置为 0
-        #
-        # 这里先把无效位置填成当前 dtype 下尽量小的值，确保 softmax 后这些位置几乎为 0。
-        mask_fill_value = torch.finfo(logits.dtype).min
-        masked_logits = logits.masked_fill(choice_mask <= 0, mask_fill_value)
-
-        # 在类别维度做 softmax，把 logits 变成概率。
-        probs = F.softmax(masked_logits, dim=-1)
-
-        # 再乘一次 mask，是为了数值上把 padding 位彻底清零，避免极端情况下残留非零值。
-        probs = probs * choice_mask
-
-        # 由于上一步把无效位直接乘成了 0，这里需要重新按“有效类别部分”归一化，
-        # 保证每个样本的预测分布和为 1。
-        probs = probs / probs.sum(dim=-1, keepdim=True).clamp(min=1e-12)
-
-        return logits, probs
+        if self.backbone_type == "multiple_choice":
+            return self._forward_multiple_choice(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                choice_mask=choice_mask,
+                token_type_ids=token_type_ids,
+            )
+        return self._forward_encoder_scorer(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            choice_mask=choice_mask,
+            token_type_ids=token_type_ids,
+        )
 
 
 #================================损失函数================================

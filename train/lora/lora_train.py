@@ -5,7 +5,7 @@ LoRA微调训练脚本 - 在全参训练后的模型基础上进行细粒度选�
 本脚本用于在全参训练后的模型上应用LoRA微调，
 训练目标是使模型能够准确预测细粒度选项（如A、B、C、D等）的概率分布
 
-使用方法: python -m lora.lora_train --config lora.json
+使用方法: python -m lora.lora_train --u 1 --loss kl_mse
 """
 
 import os
@@ -186,6 +186,9 @@ def train_epoch(
             if not torch.isfinite(grad_norm):
                 skipped_steps += 1
                 optimizer.zero_grad(set_to_none=True)
+                if scaler is not None and amp_enabled:
+                    # unscale_ 已调用后若直接跳过，需要 update() 重置 scaler 内部状态
+                    scaler.update()
                 if hasattr(model, 'stabilize_temperature_'):
                     model.stabilize_temperature_()
                 logger.warning(
@@ -341,17 +344,24 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--loss",
         type=str,
-        default="jsd",
         choices=SUPPORTED_LOSSES,
         metavar="LOSS",
         help=(
             "覆盖配置文件中的损失函数。"
             f"可选: {{{', '.join(SUPPORTED_LOSSES)}}}。"
-            "默认: jsd。"
         ),
     )
-    parser.add_argument("--epochs", type=int, default=12, help="覆盖配置文件中的训练轮次，默认12")
-
+    parser.add_argument("--epochs", type=int,  help="覆盖配置文件中的训练轮次")
+    parser.add_argument(
+        "--full-model",
+        type=str,
+        help="覆盖配置文件中的full-model地址",
+    )
+    parser.add_argument( 
+        "--output",
+        type=str,
+        help="覆盖配置文件中的输出目录前缀（会在其下创建带时间戳的子目录）",
+    )
     return parser.parse_args()
 
 
@@ -380,12 +390,18 @@ def resolve_config(args: argparse.Namespace) -> Tuple[Dict, str]:
         config["classifier_lr_multiplier"] = classifier_multiplier
         config["classifier_learning_rate"] = args.lr * classifier_multiplier
 
+    if args.output is not None:
+        config["output_dir"] = args.output  # 覆盖配置文件里的输出目录前缀
+        
     if args.loss is not None:
         config["loss_type"] = args.loss
         config["output_dir"] = config["output_dir"] + "/" + args.loss
 
     if args.epochs is not None:
         config["num_epochs"] = args.epochs
+
+    if args.full_model is not None:
+        config["base_model_path"] = args.full_model  # 覆盖配置文件里的地址
 
 
     return config, config_path
@@ -506,9 +522,7 @@ def main():
     logger.info(f"加载基础模型: {config['base_model_path']}")
     
     # 加载分词器，关闭fast以避免byte fallback告警，并启用regex修复
-    tokenizer = AutoTokenizer.from_pretrained(
-        config['base_model_path'], use_fast=False, fix_mistral_regex=True
-    )
+    tokenizer = AutoTokenizer.from_pretrained(config['base_model_path'], use_fast=False)
     
     # 创建细粒度预测模型（仅用配置构建结构，后续手动加载全参训练好的encoder权重）
     model = FineGrainedDistributionModel(
@@ -520,6 +534,7 @@ def main():
         temperature_min=config.get('temperature_min', 0.2),
         temperature_max=config.get('temperature_max', 5.0)
     )
+    logger.info(f"LoRA backbone类型: {model.backbone_type}, model_type={model.config.model_type}")
 
     # 若base_model_path指向全参训练的best_model，则加载encoder权重
     load_encoder_from_full_checkpoint(model, config['base_model_path'], logger)

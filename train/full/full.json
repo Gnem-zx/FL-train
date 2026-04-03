@@ -1,13 +1,13 @@
 {
-    "model_name": "/models/deberta-v3-large",
+    "model_name": "/models/t5-small",
     "train_data_path": "/home/dev/deberta/data/checked/new-train.json",
     "valid_data_path": "/home/dev/deberta/data/checked/new-valid.json",
     "test_data_path": "/home/dev/deberta/data/checked/new-test.json",
-    "output_dir": "/home/dev/deberta/out/full/large/bs16",
+    "output_dir": "/home/dev/deberta/out/t5-small/full",
     
     "loss_type": "kl_mse",
     "learning_rate": 1e-6,
-    "num_epochs": 10,
+    "num_epochs": 1,
     "warmup_ratio": 0.12,
     "weight_decay": 0.05,
     "max_grad_norm": 0.8,
@@ -26,7 +26,7 @@
     "save_steps": 100,
     "save_total_limit": 3,
     
-    "fp16": true,
+    "fp16": false,
     "gradient_checkpointing": true,
     "dataloader_num_workers": 4
 }

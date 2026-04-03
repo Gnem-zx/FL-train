@@ -1,4 +1,5 @@
 import math
+import inspect
 from typing import Dict, List, Optional
 
 import numpy as np
@@ -8,13 +9,13 @@ import torch.nn.functional as F
 from peft import LoraConfig, TaskType, get_peft_model
 from scipy.spatial import distance
 from scipy.stats import wasserstein_distance
-from transformers import AutoConfig, AutoModel
+from transformers import AutoConfig, AutoModel, T5EncoderModel
 
 from utils.myutils import normalize_distribution, compute_jsd_score, compute_emd_score
 
 
 class FineGrainedDistributionModel(nn.Module):
-	"""基于 DeBERTa + LoRA 的细粒度选项分布预测模型。"""
+	"""基于 Transformer Encoder + LoRA 的细粒度选项分布预测模型。"""
 
 	def __init__(
 		self,
@@ -30,12 +31,28 @@ class FineGrainedDistributionModel(nn.Module):
 		super().__init__()
 
 		self.config = AutoConfig.from_pretrained(model_name_or_path)
-		if load_pretrained:
-			self.encoder = AutoModel.from_pretrained(model_name_or_path)
+		if self.config.model_type == 't5':
+			if load_pretrained:
+				self.encoder = T5EncoderModel.from_pretrained(model_name_or_path)
+			else:
+				self.encoder = T5EncoderModel(self.config)
+			self.backbone_type = 't5_encoder'
 		else:
-			self.encoder = AutoModel.from_config(self.config)
+			if load_pretrained:
+				self.encoder = AutoModel.from_pretrained(model_name_or_path)
+			else:
+				self.encoder = AutoModel.from_config(self.config)
+			self.backbone_type = 'auto_encoder'
 
-		hidden_size = self.config.hidden_size
+		hidden_size = getattr(self.config, 'hidden_size', None)
+		if hidden_size is None:
+			hidden_size = getattr(self.config, 'd_model', None)
+		if hidden_size is None:
+			raise ValueError('无法从模型配置中解析 hidden_size/d_model，无法构建分类头')
+
+		self._encoder_accepts_token_type_ids = (
+			'token_type_ids' in inspect.signature(self.encoder.forward).parameters
+		)
 		self.classifier = nn.Sequential(
 			nn.LayerNorm(hidden_size),
 			nn.Dropout(dropout),
@@ -111,19 +128,23 @@ class FineGrainedDistributionModel(nn.Module):
 		batch_size, batch_num_options, seq_len = input_ids.shape
 		flat_input_ids = input_ids.view(batch_size * batch_num_options, seq_len)
 		flat_attention_mask = attention_mask.view(batch_size * batch_num_options, seq_len)
-		flat_token_type_ids = None
-		if token_type_ids is not None:
-			flat_token_type_ids = token_type_ids.view(batch_size * batch_num_options, seq_len)
 
-		outputs = self.encoder(
-			input_ids=flat_input_ids,
-			attention_mask=flat_attention_mask,
-			token_type_ids=flat_token_type_ids,
-		)
+		encoder_inputs = {
+			'input_ids': flat_input_ids,
+			'attention_mask': flat_attention_mask,
+		}
+		if token_type_ids is not None and self._encoder_accepts_token_type_ids:
+			encoder_inputs['token_type_ids'] = token_type_ids.view(batch_size * batch_num_options, seq_len)
 
-		cls_output = outputs.last_hidden_state[:, 0, :]
-		logits = self.classifier(cls_output).view(batch_size, batch_num_options)
+		outputs = self.encoder(**encoder_inputs)
 
+		# 对 DeBERTa/T5 统一使用 mask-mean pooling，避免依赖 [CLS] 语义。
+		token_mask = flat_attention_mask.unsqueeze(-1).to(outputs.last_hidden_state.dtype)
+		pooled_output = (outputs.last_hidden_state * token_mask).sum(dim=1)
+		pooled_output = pooled_output / token_mask.sum(dim=1).clamp(min=1e-6)
+		logits = self.classifier(pooled_output).view(batch_size, batch_num_options)
+
+		mask = None
 		if num_options is not None:
 			mask = torch.zeros_like(logits)
 			for i, n in enumerate(num_options):
@@ -141,11 +162,45 @@ class FineGrainedDistributionModel(nn.Module):
 
 
 def apply_lora(model: FineGrainedDistributionModel, config: Dict, logger) -> FineGrainedDistributionModel:
+	def _collect_linear_suffixes(module: nn.Module) -> List[str]:
+		suffixes = set()
+		for name, submodule in module.named_modules():
+			if isinstance(submodule, nn.Linear) and name:
+				suffixes.add(name.split('.')[-1])
+		return sorted(suffixes)
+
+	available_suffixes = _collect_linear_suffixes(model.encoder)
+	configured_targets = list(config['lora_target_modules'])
+	matched_targets = [name for name in configured_targets if name in available_suffixes]
+
+	if not matched_targets:
+		if model.config.model_type in {'t5', 'mt5'}:
+			auto_targets = [name for name in ['q', 'k', 'v', 'o'] if name in available_suffixes]
+		else:
+			auto_targets = [
+				name for name in ['query_proj', 'key_proj', 'value_proj', 'dense'] if name in available_suffixes
+			]
+
+		if not auto_targets:
+			raise ValueError(
+				f"LoRA target_modules 与当前模型不匹配，且无法自动推断。"
+				f"可用线性模块后缀: {available_suffixes[:20]}"
+			)
+
+		logger.warning(
+			"配置中的 lora_target_modules=%s 在当前模型中未命中，已自动切换为: %s",
+			configured_targets,
+			auto_targets,
+		)
+		target_modules = auto_targets
+	else:
+		target_modules = configured_targets
+
 	lora_config = LoraConfig(
 		r=config['lora_r'],
 		lora_alpha=config['lora_alpha'],
 		lora_dropout=config['lora_dropout'],
-		target_modules=config['lora_target_modules'],
+		target_modules=target_modules,
 		bias='none',
 		task_type=TaskType.FEATURE_EXTRACTION,
 	)
@@ -154,7 +209,7 @@ def apply_lora(model: FineGrainedDistributionModel, config: Dict, logger) -> Fin
 	logger.info(f"  r: {config['lora_r']}")
 	logger.info(f"  alpha: {config['lora_alpha']}")
 	logger.info(f"  dropout: {config['lora_dropout']}")
-	logger.info(f"  target_modules: {config['lora_target_modules']}")
+	logger.info(f"  target_modules: {target_modules}")
 
 	model.encoder = get_peft_model(model.encoder, lora_config)
 	model.encoder.print_trainable_parameters()

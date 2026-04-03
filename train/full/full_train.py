@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-全参数训练脚本 - 训练 DeBERTa-v3-base 模型预测粗粒度选项概率分布。
+全参数训练脚本 - 训练文本编码模型预测粗粒度选项概率分布。
 
 使用方法:
 1. python  -m full.full_train --config full.json --u 1
@@ -22,7 +22,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 from tqdm import tqdm
-from transformers import DebertaV2Tokenizer, get_linear_schedule_with_warmup
+from transformers import AutoTokenizer, get_linear_schedule_with_warmup
 
 try:
     from torch.utils.tensorboard import SummaryWriter
@@ -91,7 +91,7 @@ def save_training_visualization(history: List[Dict[str, float]], output_dir: str
 def parse_args() -> argparse.Namespace:
     """解析命令行参数。"""
     parser = argparse.ArgumentParser(
-        description="全参数训练 DeBERTa 模型预测粗粒度概率分布",
+        description="全参数训练模型预测粗粒度概率分布",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=textwrap.dedent(f"""
                 示例:
@@ -426,13 +426,14 @@ def main():
     analyze_class_distribution(test_data, "测试", logger)
 
     logger.info(f"加载分词器: {config['model_name']}")
-    tokenizer = DebertaV2Tokenizer.from_pretrained(
-        config["model_name"], use_fast=False, fix_mistral_regex=True
-    )
+    tokenizer = AutoTokenizer.from_pretrained(config["model_name"], use_fast=False)
 
     model_num_classes = config.get("num_classes", max_num_classes_in_data)
     logger.info(f"加载模型: {config['model_name']}")
     model = DistributionPredictionModel(model_name=config["model_name"], num_classes=model_num_classes)
+    logger.info(f"模型后端: {model.backbone_type}")
+    if model.fallback_reason:
+        logger.info(f"模型后端回退原因: {model.fallback_reason}")
     model.to(device)
 
     total_params = sum(p.numel() for p in model.parameters())

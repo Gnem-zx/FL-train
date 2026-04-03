@@ -11,7 +11,7 @@
 # 3. 要求 u 只能从 0~7 中取，且每个 u 只能使用一次
 # 4. 因此最多只能并发 8 个任务
 
-# ./full.sh  --loss jsd && ./full.sh  --loss kl_mse && ./full.sh  --loss cross_entropy
+# ./full.sh  --loss jsd && ./full.sh  --loss kl_mse 
 
 set -euo pipefail
 
@@ -96,7 +96,7 @@ LEARNING_RATES=(
 #               4 5 6 7  0 1 2 3
 #               4 5 6 7  0 1 2 3 )
 
-U_CANDIDATES=( 5 6 7 )
+U_CANDIDATES=( 4 5  )
 
 # 日志目录：按 loss 函数分组
 LOG_DIR="/home/dev/deberta/logs/full/${LOSS_FUNC}"

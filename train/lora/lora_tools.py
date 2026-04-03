@@ -16,22 +16,48 @@ def load_encoder_from_full_checkpoint(model: nn.Module, checkpoint_dir: str, log
 
     state = torch.load(weight_path, map_location='cpu')
 
-    PREFIX = 'model.deberta.'
-    encoder_state = {
-        k[len(PREFIX):]: v
-        for k, v in state.items()
-        if k.startswith(PREFIX)
-    }
+    model_state_keys = set(model.encoder.state_dict().keys())
+    candidate_prefixes = [
+        '',
+        'encoder.',
+        'model.deberta.',
+        'model.bert.',
+        'model.roberta.',
+        'model.encoder.',
+    ]
 
-    if not encoder_state:
-        sample_keys = list(state.keys())[:8]
-        logger.warning(f"未找到 '{PREFIX}' 前缀的权重，跳过加载；示例key: {sample_keys}")
+    best_prefix = None
+    best_state = {}
+    best_hits = 0
+
+    for prefix in candidate_prefixes:
+        if prefix == '':
+            candidate = state
+        else:
+            candidate = {
+                k[len(prefix):]: v
+                for k, v in state.items()
+                if k.startswith(prefix)
+            }
+
+        hits = sum(1 for k in candidate.keys() if k in model_state_keys)
+        if hits > best_hits:
+            best_hits = hits
+            best_prefix = prefix
+            best_state = candidate
+
+    if best_hits == 0:
+        sample_keys = list(state.keys())[:12]
+        logger.warning(
+            "未能从 full checkpoint 中匹配到可加载的 encoder 权重，跳过加载；示例key: %s",
+            sample_keys,
+        )
         return
 
-    missing, unexpected = model.encoder.load_state_dict(encoder_state, strict=False)
+    missing, unexpected = model.encoder.load_state_dict(best_state, strict=False)
     logger.info(
         f"加载全参 encoder 权重完成，"
-        f"命中={len(encoder_state)}, missing={len(missing)}, unexpected={len(unexpected)}"
+        f"prefix='{best_prefix}', 命中={best_hits}, missing={len(missing)}, unexpected={len(unexpected)}"
     )
 
     if missing:
