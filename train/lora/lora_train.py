@@ -333,6 +333,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--config", type=str, help="配置文件路径")
     parser.add_argument(
         "--lr",
+        dest="lr",
         type=float,
         help=(
             f"覆盖 {DEFAULT_CONFIG_PATH} 中的学习率。"
@@ -343,6 +344,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--u", type=int, default=1, help="使用的 GPU 编号，默认值为 1")
     parser.add_argument(
         "--loss",
+        dest="loss",
         type=str,
         choices=SUPPORTED_LOSSES,
         metavar="LOSS",
@@ -351,17 +353,25 @@ def parse_args() -> argparse.Namespace:
             f"可选: {{{', '.join(SUPPORTED_LOSSES)}}}。"
         ),
     )
-    parser.add_argument("--epochs", type=int,  help="覆盖配置文件中的训练轮次")
+    parser.add_argument(
+        "--epochs",
+        dest="epochs",
+        type=int,
+        help="覆盖配置文件中的训练轮次",
+    )
     parser.add_argument(
         "--full-model",
+        dest="full_model",
         type=str,
-        help="覆盖配置文件中的full-model地址",
+        help="覆盖配置文件中的 base_model_path",
     )
-    parser.add_argument( 
+    parser.add_argument(
         "--output",
+        dest="output",
         type=str,
         help="覆盖配置文件中的输出目录前缀（会在其下创建带时间戳的子目录）",
     )
+    parser.add_argument("--seed", type=int, help="覆盖配置文件中的随机种子")
     return parser.parse_args()
 
 
@@ -395,13 +405,15 @@ def resolve_config(args: argparse.Namespace) -> Tuple[Dict, str]:
         
     if args.loss is not None:
         config["loss_type"] = args.loss
-        config["output_dir"] = config["output_dir"] + "/" + args.loss
 
     if args.epochs is not None:
         config["num_epochs"] = args.epochs
 
     if args.full_model is not None:
         config["base_model_path"] = args.full_model  # 覆盖配置文件里的地址
+
+    if args.seed is not None:
+        config["seed"] = args.seed
 
 
     return config, config_path

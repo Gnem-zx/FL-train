@@ -2,6 +2,7 @@
 
 
 out/
+out-seed-*/
 *.tar
 
 # Python cache
