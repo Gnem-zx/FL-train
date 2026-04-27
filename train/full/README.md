@@ -200,7 +200,11 @@ $$
 8. 调用 optimizer.step() 和 scheduler.step()。
 9. 定期打印平均 loss、学习率、序列长度和显存峰值。
 
-如果 fp16 为 true 且设备是 CUDA，则会启用自动混合精度与 GradScaler。
+mixed_precision 可显式设置为 none、fp16、bf16：
+
+- fp16：启用 float16 autocast 与 GradScaler。
+- bf16：启用 bfloat16 autocast，不使用 GradScaler。
+- none：关闭混合精度。
 
 如果 gradient_checkpointing 为 true，则会启用梯度检查点，以减少显存占用，但会增加一定计算开销。
 
@@ -284,7 +288,7 @@ checkpoint-epoch-10/checkpoint.pt
   "save_steps": 100,
   "save_total_limit": 3,
 
-  "fp16": true,
+  "mixed_precision": "fp16",
   "gradient_checkpointing": true,
   "dataloader_num_workers": 4
 }
@@ -317,7 +321,7 @@ checkpoint-epoch-10/checkpoint.pt
 ### 6.3 训练稳定性与显存相关
 
 - gradient_accumulation_steps：梯度累计步数。大于 1 时，可用更小显存模拟更大有效 batch。
-- fp16：是否启用混合精度训练。只有在 CUDA 环境下才真正生效。
+- mixed_precision：显式设置混合精度模式，可选 none、fp16、bf16。仅在 CUDA 环境下生效。
 - gradient_checkpointing：是否启用梯度检查点，用显存换算力。
 - dataloader_num_workers：DataLoader 的 worker 数量。数值过大可能增加 CPU 压力或启动开销。
 

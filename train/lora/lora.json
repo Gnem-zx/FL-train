@@ -30,7 +30,7 @@
     "kl_weight": 1.0,
     "mse_weight": 0.2,
     "dataloader_num_workers": 4,
-    "fp16": false,
+    "mixed_precision": "none",
     "gradient_checkpointing": true,
     "print_train_examples": 0,
     "print_predict_examples": 2,

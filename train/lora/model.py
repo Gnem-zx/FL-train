@@ -1,6 +1,6 @@
 import math
 import inspect
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import torch
@@ -9,7 +9,7 @@ import torch.nn.functional as F
 from peft import LoraConfig, TaskType, get_peft_model
 from scipy.spatial import distance
 from scipy.stats import wasserstein_distance
-from transformers import AutoConfig, AutoModel, T5EncoderModel
+from transformers import AutoConfig, AutoModel, AutoModelForCausalLM, T5EncoderModel
 
 from utils.myutils import normalize_distribution, compute_jsd_score, compute_emd_score
 
@@ -38,15 +38,15 @@ class FineGrainedDistributionModel(nn.Module):
 				self.encoder = T5EncoderModel(self.config)
 			self.backbone_type = 't5_encoder'
 		else:
-			if load_pretrained:
-				self.encoder = AutoModel.from_pretrained(model_name_or_path)
-			else:
-				self.encoder = AutoModel.from_config(self.config)
+			self.encoder = self._load_encoder_backbone(
+				model_name_or_path=model_name_or_path,
+				load_pretrained=load_pretrained,
+			)
 			self.backbone_type = 'auto_encoder'
 
-		hidden_size = getattr(self.config, 'hidden_size', None)
-		if hidden_size is None:
-			hidden_size = getattr(self.config, 'd_model', None)
+		self.config = getattr(self.encoder, 'config', self.config)
+
+		hidden_size = self._resolve_hidden_size(self.config, self.encoder)
 		if hidden_size is None:
 			raise ValueError('无法从模型配置中解析 hidden_size/d_model，无法构建分类头')
 
@@ -73,6 +73,74 @@ class FineGrainedDistributionModel(nn.Module):
 		self.register_buffer('default_temperature_logit', torch.tensor(initial_logit, dtype=torch.float32))
 		self.temperature_logit = nn.Parameter(torch.tensor(initial_logit, dtype=torch.float32))
 		self.logit_mask_fill_value = -1e4
+
+	@staticmethod
+	def _pick_int_config_value(config_obj: Any) -> Optional[int]:
+		for attr_name in ('hidden_size', 'd_model', 'n_embd', 'dim', 'model_dim'):
+			value = getattr(config_obj, attr_name, None)
+			if isinstance(value, int):
+				return value
+		return None
+
+	def _resolve_hidden_size(self, config_obj: Any, encoder: Optional[nn.Module]) -> Optional[int]:
+		hidden_size = self._pick_int_config_value(config_obj)
+		if hidden_size is not None:
+			return hidden_size
+
+		if hasattr(config_obj, 'get_text_config'):
+			try:
+				text_config = config_obj.get_text_config()
+			except TypeError:
+				text_config = None
+			if text_config is not None:
+				hidden_size = self._pick_int_config_value(text_config)
+				if hidden_size is not None:
+					return hidden_size
+
+		for nested_config_name in ('text_config', 'language_config', 'llm_config', 'backbone_config'):
+			nested_config = getattr(config_obj, nested_config_name, None)
+			if nested_config is None:
+				continue
+			hidden_size = self._pick_int_config_value(nested_config)
+			if hidden_size is not None:
+				return hidden_size
+
+		if encoder is not None and hasattr(encoder, 'get_input_embeddings'):
+			embeddings = encoder.get_input_embeddings()
+			if embeddings is not None:
+				embedding_dim = getattr(embeddings, 'embedding_dim', None)
+				if isinstance(embedding_dim, int):
+					return embedding_dim
+				weight = getattr(embeddings, 'weight', None)
+				if weight is not None and len(weight.shape) >= 2:
+					return int(weight.shape[-1])
+
+		return None
+
+	def _load_encoder_backbone(self, model_name_or_path: str, load_pretrained: bool) -> nn.Module:
+		has_nested_text_config = getattr(self.config, 'text_config', None) is not None
+		has_top_level_hidden_size = self._pick_int_config_value(self.config) is not None
+
+		if has_nested_text_config and not has_top_level_hidden_size:
+			try:
+				if load_pretrained:
+					causal_lm = AutoModelForCausalLM.from_pretrained(model_name_or_path)
+				else:
+					causal_lm = AutoModelForCausalLM.from_config(self.config)
+
+				if hasattr(causal_lm, 'model'):
+					return causal_lm.model
+				if hasattr(causal_lm, 'get_encoder'):
+					encoder = causal_lm.get_encoder()
+					if isinstance(encoder, nn.Module):
+						return encoder
+				return causal_lm
+			except Exception:
+				pass
+
+		if load_pretrained:
+			return AutoModel.from_pretrained(model_name_or_path)
+		return AutoModel.from_config(self.config)
 
 	def stabilize_temperature_(self):
 		with torch.no_grad():
@@ -142,6 +210,9 @@ class FineGrainedDistributionModel(nn.Module):
 		token_mask = flat_attention_mask.unsqueeze(-1).to(outputs.last_hidden_state.dtype)
 		pooled_output = (outputs.last_hidden_state * token_mask).sum(dim=1)
 		pooled_output = pooled_output / token_mask.sum(dim=1).clamp(min=1e-6)
+		# 兼容 Qwen bf16 编码器 + float32 分类头，避免 LayerNorm dtype 冲突。
+		classifier_dtype = next(self.classifier.parameters()).dtype
+		pooled_output = pooled_output.to(classifier_dtype)
 		logits = self.classifier(pooled_output).view(batch_size, batch_num_options)
 
 		mask = None
@@ -178,7 +249,9 @@ def apply_lora(model: FineGrainedDistributionModel, config: Dict, logger) -> Fin
 			auto_targets = [name for name in ['q', 'k', 'v', 'o'] if name in available_suffixes]
 		else:
 			auto_targets = [
-				name for name in ['query_proj', 'key_proj', 'value_proj', 'dense'] if name in available_suffixes
+				name
+				for name in ['query_proj', 'key_proj', 'value_proj', 'dense', 'q_proj', 'k_proj', 'v_proj', 'o_proj']
+				if name in available_suffixes
 			]
 
 		if not auto_targets:

@@ -51,6 +51,48 @@ from utils.myutils import (
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CONFIG_PATH = os.path.join(BASE_DIR, "full.json")
 SUPPORTED_LOSSES = ["jsd", "kl_mse", "cross_entropy"]
+SUPPORTED_MIXED_PRECISION = ["none", "fp16", "bf16"]
+
+
+def create_grad_scaler(enabled: bool):
+    """兼容不同 PyTorch 版本的 GradScaler 构造方式。"""
+    torch_amp = getattr(torch, "amp", None)
+    if torch_amp is not None and hasattr(torch_amp, "GradScaler"):
+        return torch_amp.GradScaler("cuda", enabled=enabled)
+    return torch.cuda.amp.GradScaler(enabled=enabled)
+
+
+def resolve_mixed_precision_mode(
+    config: Dict[str, Any],
+    model: nn.Module,
+    device: torch.device,
+    logger: logging.Logger,
+) -> Tuple[str, bool, bool]:
+    """解析并校验混合精度模式，返回 (mode, use_fp16, use_bf16)。"""
+    mode = str(config.get("mixed_precision", "none")).strip().lower()
+    if mode not in SUPPORTED_MIXED_PRECISION:
+        raise ValueError(
+            f"mixed_precision 配置无效: {mode}，可选值: {SUPPORTED_MIXED_PRECISION}"
+        )
+
+    if device.type != "cuda":
+        if mode != "none":
+            logger.warning(
+                f"当前设备不是CUDA，mixed_precision={mode} 已自动禁用"
+            )
+        return mode, False, False
+
+    use_fp16 = mode == "fp16"
+    use_bf16 = mode == "bf16"
+    if use_fp16:
+        first_float_param = next((p for p in model.parameters() if p.is_floating_point()), None)
+        if first_float_param is not None and first_float_param.dtype == torch.bfloat16:
+            logger.warning("配置 mixed_precision=fp16 但模型参数为 bfloat16，已自动切换为 bf16")
+            mode = "bf16"
+            use_fp16 = False
+            use_bf16 = True
+
+    return mode, use_fp16, use_bf16
 
 
 def save_training_visualization(history: List[Dict[str, float]], output_dir: str, logger: logging.Logger) -> None:
@@ -143,6 +185,15 @@ def parse_args() -> argparse.Namespace:
         type=float,
         help="覆盖配置文件中的 early_stopping_min_delta（判定为提升所需的最小 JSD 增量）",
     )
+    parser.add_argument(
+        "--mixed_precision",
+        type=str,
+        choices=SUPPORTED_MIXED_PRECISION,
+        help=(
+            "覆盖配置文件中的 mixed_precision。"
+            f"可选: {{{', '.join(SUPPORTED_MIXED_PRECISION)}}}。"
+        ),
+    )
     return parser.parse_args()
 
 
@@ -184,6 +235,17 @@ def resolve_config(args: argparse.Namespace) -> Tuple[Dict, str, Dict[str, Any]]
         config["early_stopping_min_delta"] = args.early_stopping_min_delta
         cli_overrides["early_stopping_min_delta"] = args.early_stopping_min_delta
 
+    if args.mixed_precision is not None:
+        config["mixed_precision"] = args.mixed_precision
+        cli_overrides["mixed_precision"] = args.mixed_precision
+
+    # 向后兼容旧字段 fp16，并将结果显式写回 mixed_precision。
+    if "mixed_precision" not in config:
+        if "fp16" in config:
+            config["mixed_precision"] = "fp16" if bool(config.get("fp16", False)) else "none"
+        else:
+            config["mixed_precision"] = "none"
+
     return config, config_path, cli_overrides
 
 
@@ -214,13 +276,16 @@ def train_epoch(
     max_grad_norm: float,
     gradient_accumulation_steps: int = 1,
     use_fp16: bool = False,
-    scaler: Optional[torch.amp.GradScaler] = None,
+    use_bf16: bool = False,
+    scaler: Optional[Any] = None,
     writer: Optional[Any] = None,
     global_step: int = 0,
 ) -> Tuple[float, int]:
     """训练一个 epoch。"""
     model.train()
-    amp_enabled = use_fp16 and device.type == "cuda"
+    amp_enabled = (use_fp16 or use_bf16) and device.type == "cuda"
+    amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
+    use_grad_scaler = scaler is not None and use_fp16 and amp_enabled
     total_loss = 0.0
     num_steps = 0
     skipped_steps = 0
@@ -252,7 +317,7 @@ def train_epoch(
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
 
-        with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=amp_enabled):
+        with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp_enabled):
             _, pred_probs = model(**model_inputs)
             loss = criterion(pred_probs, labels, actual_num_classes)
 
@@ -267,14 +332,14 @@ def train_epoch(
         loss_value = float(loss.detach().cpu().item())
         loss = loss / gradient_accumulation_steps
 
-        if scaler is not None and amp_enabled:
+        if use_grad_scaler:
             scaler.scale(loss).backward()
         else:
             loss.backward()
 
         should_step = ((step + 1) % gradient_accumulation_steps == 0) or ((step + 1) == len(dataloader))
         if should_step:
-            if scaler is not None and amp_enabled:
+            if use_grad_scaler:
                 scaler.unscale_(optimizer)
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
 
@@ -286,7 +351,7 @@ def train_epoch(
             if not math.isfinite(grad_norm_value):
                 skipped_steps += 1
                 optimizer.zero_grad(set_to_none=True)
-                if scaler is not None and amp_enabled:
+                if use_grad_scaler:
                     # 如果在 unscale_ 之后跳过本步，需要 update 以重置 scaler 状态。
                     scaler.update()
                 logger.warning(
@@ -294,7 +359,7 @@ def train_epoch(
                 )
                 continue
 
-            if scaler is not None and amp_enabled:
+            if use_grad_scaler:
                 scaler.step(optimizer)
                 scaler.update()
             else:
@@ -365,10 +430,12 @@ def evaluate(
     logger: logging.Logger,
     print_examples: int = 0,
     use_fp16: bool = False,
+    use_bf16: bool = False,
 ) -> Tuple[float, Dict[str, float], List[Dict]]:
     """评估模型。"""
     model.eval()
-    amp_enabled = use_fp16 and device.type == "cuda"
+    amp_enabled = (use_fp16 or use_bf16) and device.type == "cuda"
+    amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
     total_loss = 0.0
     num_steps = 0
     logged_nonfinite_pred = False
@@ -399,7 +466,7 @@ def evaluate(
             if "token_type_ids" in batch:
                 model_inputs["token_type_ids"] = batch["token_type_ids"].to(device)
 
-            with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=amp_enabled):
+            with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp_enabled):
                 _, pred_probs = model(**model_inputs)
             if not torch.isfinite(pred_probs).all():
                 if not logged_nonfinite_pred:
@@ -407,7 +474,7 @@ def evaluate(
                     logged_nonfinite_pred = True
                 pred_probs = torch.nan_to_num(pred_probs, nan=0.0, posinf=1.0, neginf=0.0)
 
-            with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=amp_enabled):
+            with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp_enabled):
                 loss = criterion(pred_probs, labels, actual_num_classes)
             if not torch.isfinite(loss):
                 if not logged_nonfinite_loss:
@@ -576,14 +643,19 @@ def main():
     )
 
     gradient_accumulation_steps = max(1, int(config.get("gradient_accumulation_steps", 1)))
-    use_fp16 = bool(config.get("fp16", False)) and device.type == "cuda"
-    if bool(config.get("fp16", False)) and device.type != "cuda":
-        logger.warning("当前设备不是CUDA，fp16已自动禁用")
+    precision_mode, use_fp16, use_bf16 = resolve_mixed_precision_mode(
+        config=config,
+        model=model,
+        device=device,
+        logger=logger,
+    )
+    config["mixed_precision"] = precision_mode
+
     if config.get("gradient_checkpointing", True):
         model.enable_gradient_checkpointing()
         logger.info("已启用 gradient checkpointing")
     logger.info(f"梯度累计步数: {gradient_accumulation_steps}")
-    logger.info(f"混合精度训练: {use_fp16}")
+    logger.info(f"混合精度训练: {precision_mode}")
 
     total_steps = math.ceil(len(train_loader) / gradient_accumulation_steps) * config["num_epochs"]
     warmup_steps = int(total_steps * config["warmup_ratio"])
@@ -597,7 +669,7 @@ def main():
     logger.info(f"预热步数: {warmup_steps}")
 
     criterion = DistributionLoss(loss_type=config.get("loss_type", "kl_mse"))
-    scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)
+    scaler = create_grad_scaler(enabled=use_fp16)
 
     logger.info("开始训练...")
     best_jsd = 0.0
@@ -633,6 +705,7 @@ def main():
             config["max_grad_norm"],
             gradient_accumulation_steps=gradient_accumulation_steps,
             use_fp16=use_fp16,
+            use_bf16=use_bf16,
             scaler=scaler,
             writer=writer,
             global_step=global_step,
@@ -646,6 +719,7 @@ def main():
             device,
             logger,
             use_fp16=use_fp16,
+            use_bf16=use_bf16,
         )
         logger.info(f"验证损失: {valid_loss:.4f}")
         logger.info(f"验证JSD: {valid_metrics['jsd']:.4f} (±{valid_metrics['jsd_std']:.4f})")
@@ -738,6 +812,7 @@ def main():
         logger,
         print_examples=config["print_predict_examples"],
         use_fp16=use_fp16,
+        use_bf16=use_bf16,
     )
 
     logger.info(f"测试损失: {test_loss:.4f}")

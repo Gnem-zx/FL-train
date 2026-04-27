@@ -5,6 +5,9 @@ out/
 out-seed-*/
 *.tar
 
+paper/
+
+
 # Python cache
 __pycache__/
 *.py[cod]
@@ -73,3 +76,5 @@ temp/
 *.tmp
 
 core.525
+
+

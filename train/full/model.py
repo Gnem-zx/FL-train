@@ -24,7 +24,13 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers import AutoConfig, AutoModel, AutoModelForMultipleChoice, T5EncoderModel
+from transformers import (
+    AutoConfig,
+    AutoModel,
+    AutoModelForCausalLM,
+    AutoModelForMultipleChoice,
+    T5EncoderModel,
+)
 
 from utils.myutils import compute_jsd_score, compute_emd_score, normalize_distribution
 
@@ -74,19 +80,80 @@ class DistributionPredictionModel(nn.Module):
             except ValueError as exc:
                 self._init_encoder_scorer(model_name, fallback_reason=str(exc))
 
+    @staticmethod
+    def _pick_int_config_value(config_obj: Any) -> Optional[int]:
+        for attr_name in ("hidden_size", "d_model", "n_embd", "dim", "model_dim"):
+            value = getattr(config_obj, attr_name, None)
+            if isinstance(value, int):
+                return value
+        return None
+
+    def _resolve_hidden_size(self, config_obj: Any, encoder: Optional[nn.Module]) -> Optional[int]:
+        hidden_size = self._pick_int_config_value(config_obj)
+        if hidden_size is not None:
+            return hidden_size
+
+        if hasattr(config_obj, "get_text_config"):
+            try:
+                text_config = config_obj.get_text_config()
+            except TypeError:
+                text_config = None
+            if text_config is not None:
+                hidden_size = self._pick_int_config_value(text_config)
+                if hidden_size is not None:
+                    return hidden_size
+
+        for nested_config_name in ("text_config", "language_config", "llm_config", "backbone_config"):
+            nested_config = getattr(config_obj, nested_config_name, None)
+            if nested_config is None:
+                continue
+            hidden_size = self._pick_int_config_value(nested_config)
+            if hidden_size is not None:
+                return hidden_size
+
+        if encoder is not None and hasattr(encoder, "get_input_embeddings"):
+            embeddings = encoder.get_input_embeddings()
+            if embeddings is not None:
+                embedding_dim = getattr(embeddings, "embedding_dim", None)
+                if isinstance(embedding_dim, int):
+                    return embedding_dim
+                weight = getattr(embeddings, "weight", None)
+                if weight is not None and len(weight.shape) >= 2:
+                    return int(weight.shape[-1])
+
+        return None
+
+    def _load_encoder_backbone(self, model_name: str) -> nn.Module:
+        has_nested_text_config = getattr(self.config, "text_config", None) is not None
+        has_top_level_hidden_size = self._pick_int_config_value(self.config) is not None
+
+        # 多模态壳配置（如 Qwen3.5）在 AutoModel 下可能触发权重前缀错配，优先走 CausalLM 再提取文本骨干。
+        if has_nested_text_config and not has_top_level_hidden_size:
+            try:
+                causal_lm = AutoModelForCausalLM.from_pretrained(model_name)
+                if hasattr(causal_lm, "model"):
+                    return cast(nn.Module, causal_lm.model)
+                if hasattr(causal_lm, "get_encoder"):
+                    encoder = causal_lm.get_encoder()
+                    if isinstance(encoder, nn.Module):
+                        return encoder
+                return cast(nn.Module, causal_lm)
+            except Exception:
+                pass
+
+        return AutoModel.from_pretrained(model_name)
+
     def _init_encoder_scorer(self, model_name: str, fallback_reason: str = ""):
         if self.config.model_type == "t5":
             self.encoder = T5EncoderModel.from_pretrained(model_name)
         else:
-            self.encoder = AutoModel.from_pretrained(model_name)
+            self.encoder = self._load_encoder_backbone(model_name)
 
-        self.config = self.encoder.config
+        self.config = getattr(self.encoder, "config", self.config)
         self.backbone_type = "encoder_scorer"
         self.fallback_reason = fallback_reason
 
-        hidden_size = cast(Optional[int], getattr(self.config, "hidden_size", None))
-        if hidden_size is None:
-            hidden_size = cast(Optional[int], getattr(self.config, "d_model", None))
+        hidden_size = self._resolve_hidden_size(self.config, self.encoder)
         if hidden_size is None:
             raise ValueError("无法从模型配置中解析 hidden_size/d_model，无法构建打分头")
 
@@ -166,11 +233,18 @@ class DistributionPredictionModel(nn.Module):
             encoder_inputs["token_type_ids"] = token_type_ids.view(batch_size * num_choices, seq_len)
 
         outputs = self.encoder(**encoder_inputs)
-        last_hidden = outputs.last_hidden_state
+        last_hidden = getattr(outputs, "last_hidden_state", None)
+        if last_hidden is None:
+            hidden_states = getattr(outputs, "hidden_states", None)
+            if hidden_states:
+                last_hidden = hidden_states[-1]
+        if last_hidden is None:
+            raise RuntimeError("encoder 输出中缺少 last_hidden_state，无法进行均值池化打分")
 
         # 对不同 backbone 统一使用 attention-mask 下的均值池化，避免依赖 [CLS] 语义。
         token_mask = flat_attention_mask.unsqueeze(-1).to(last_hidden.dtype)
         pooled = (last_hidden * token_mask).sum(dim=1) / token_mask.sum(dim=1).clamp(min=1e-6)
+        pooled = pooled.to(self.classifier.weight.dtype)
 
         logits = self.classifier(self.dropout(pooled)).view(batch_size, num_choices)
         return self._apply_choice_mask_and_softmax(logits, choice_mask)

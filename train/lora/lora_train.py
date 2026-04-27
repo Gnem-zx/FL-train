@@ -109,7 +109,8 @@ def train_epoch(
     max_grad_norm: float,
     gradient_accumulation_steps: int = 1,
     use_fp16: bool = False,
-    scaler: Optional[torch.cuda.amp.GradScaler] = None,
+    use_bf16: bool = False,
+    scaler: Optional[Any] = None,
     writer: Optional[Any] = None,
     global_step: int = 0,
 ) -> Tuple[float, int]:
@@ -131,7 +132,9 @@ def train_epoch(
         平均训练损失
     """
     model.train()
-    amp_enabled = use_fp16 and device.type == "cuda"
+    amp_enabled = (use_fp16 or use_bf16) and device.type == "cuda"
+    amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
+    use_grad_scaler = scaler is not None and use_fp16 and amp_enabled
     total_loss = 0.0
     num_steps = 0
     skipped_steps = 0
@@ -151,7 +154,7 @@ def train_epoch(
             token_type_ids = token_type_ids.to(device)
         
         # 前向传播
-        with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=amp_enabled):
+        with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp_enabled):
             pred_probs = model(input_ids, attention_mask, token_type_ids, num_options)
             # 计算损失
             loss = criterion(pred_probs, labels, num_options)
@@ -170,14 +173,14 @@ def train_epoch(
         loss = loss / gradient_accumulation_steps
         
         # 反向传播
-        if scaler is not None and amp_enabled:
+        if use_grad_scaler:
             scaler.scale(loss).backward()
         else:
             loss.backward()
 
         should_step = ((step + 1) % gradient_accumulation_steps == 0) or ((step + 1) == len(dataloader))
         if should_step:
-            if scaler is not None and amp_enabled:
+            if use_grad_scaler:
                 scaler.unscale_(optimizer)
 
             # 梯度裁剪
@@ -186,7 +189,7 @@ def train_epoch(
             if not torch.isfinite(grad_norm):
                 skipped_steps += 1
                 optimizer.zero_grad(set_to_none=True)
-                if scaler is not None and amp_enabled:
+                if use_grad_scaler:
                     # unscale_ 已调用后若直接跳过，需要 update() 重置 scaler 内部状态
                     scaler.update()
                 if hasattr(model, 'stabilize_temperature_'):
@@ -197,7 +200,7 @@ def train_epoch(
                 continue
 
             # 更新参数
-            if scaler is not None and amp_enabled:
+            if use_grad_scaler:
                 scaler.step(optimizer)
                 scaler.update()
             else:
@@ -242,6 +245,7 @@ def evaluate(
     logger: logging.Logger,
     print_examples: int = 0,
     use_fp16: bool = False,
+    use_bf16: bool = False,
 ) -> Tuple[float, Dict[str, float], List[Dict]]:
     """
     评估模型
@@ -258,7 +262,8 @@ def evaluate(
         平均损失、评估指标字典、预测示例列表
     """
     model.eval()
-    amp_enabled = use_fp16 and device.type == "cuda"
+    amp_enabled = (use_fp16 or use_bf16) and device.type == "cuda"
+    amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
     total_loss = 0.0
     num_steps = 0
     
@@ -282,14 +287,14 @@ def evaluate(
                 token_type_ids = token_type_ids.to(device)
             
             # 前向传播
-            with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=amp_enabled):
+            with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp_enabled):
                 pred_probs = model(input_ids, attention_mask, token_type_ids, num_options)
             if not torch.isfinite(pred_probs).all():
                 logger.warning("评估阶段检测到非有限预测概率，已回退为有限值继续计算")
                 pred_probs = torch.nan_to_num(pred_probs, nan=0.0, posinf=1.0, neginf=0.0)
             
             # 计算损失
-            with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=amp_enabled):
+            with torch.autocast(device_type="cuda", dtype=amp_dtype, enabled=amp_enabled):
                 loss = criterion(pred_probs, labels, num_options)
             if not torch.isfinite(loss):
                 logger.warning("评估阶段检测到非有限loss，该batch损失按0处理继续执行")
@@ -325,6 +330,48 @@ def evaluate(
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CONFIG_PATH = os.path.join(BASE_DIR, "lora.json")
 SUPPORTED_LOSSES = ["jsd", "kl_mse", "cross_entropy"]
+SUPPORTED_MIXED_PRECISION = ["none", "fp16", "bf16"]
+
+
+def create_grad_scaler(enabled: bool):
+    """兼容不同 PyTorch 版本的 GradScaler 构造方式。"""
+    torch_amp = getattr(torch, "amp", None)
+    if torch_amp is not None and hasattr(torch_amp, "GradScaler"):
+        return torch_amp.GradScaler("cuda", enabled=enabled)
+    return torch.cuda.amp.GradScaler(enabled=enabled)
+
+
+def resolve_mixed_precision_mode(
+    config: Dict[str, Any],
+    model: nn.Module,
+    device: torch.device,
+    logger: logging.Logger,
+) -> Tuple[str, bool, bool]:
+    """解析并校验混合精度模式，返回 (mode, use_fp16, use_bf16)。"""
+    mode = str(config.get("mixed_precision", "none")).strip().lower()
+    if mode not in SUPPORTED_MIXED_PRECISION:
+        raise ValueError(
+            f"mixed_precision 配置无效: {mode}，可选值: {SUPPORTED_MIXED_PRECISION}"
+        )
+
+    if device.type != "cuda":
+        if mode != "none":
+            logger.warning(
+                f"当前设备不是CUDA，mixed_precision={mode} 已自动禁用"
+            )
+        return mode, False, False
+
+    use_fp16 = mode == "fp16"
+    use_bf16 = mode == "bf16"
+    if use_fp16:
+        first_float_param = next((p for p in model.parameters() if p.is_floating_point()), None)
+        if first_float_param is not None and first_float_param.dtype == torch.bfloat16:
+            logger.warning("配置 mixed_precision=fp16 但模型参数为 bfloat16，已自动切换为 bf16")
+            mode = "bf16"
+            use_fp16 = False
+            use_bf16 = True
+
+    return mode, use_fp16, use_bf16
 
 
 def parse_args() -> argparse.Namespace:
@@ -372,6 +419,15 @@ def parse_args() -> argparse.Namespace:
         help="覆盖配置文件中的输出目录前缀（会在其下创建带时间戳的子目录）",
     )
     parser.add_argument("--seed", type=int, help="覆盖配置文件中的随机种子")
+    parser.add_argument(
+        "--mixed_precision",
+        type=str,
+        choices=SUPPORTED_MIXED_PRECISION,
+        help=(
+            "覆盖配置文件中的 mixed_precision。"
+            f"可选: {{{', '.join(SUPPORTED_MIXED_PRECISION)}}}。"
+        ),
+    )
     return parser.parse_args()
 
 
@@ -414,6 +470,16 @@ def resolve_config(args: argparse.Namespace) -> Tuple[Dict, str]:
 
     if args.seed is not None:
         config["seed"] = args.seed
+
+    if args.mixed_precision is not None:
+        config["mixed_precision"] = args.mixed_precision
+
+    # 向后兼容旧字段 fp16，并将结果显式写回 mixed_precision。
+    if "mixed_precision" not in config:
+        if "fp16" in config:
+            config["mixed_precision"] = "fp16" if bool(config.get("fp16", False)) else "none"
+        else:
+            config["mixed_precision"] = "none"
 
 
     return config, config_path
@@ -496,13 +562,6 @@ def main():
         logger.info(f"GPU内存: {torch.cuda.get_device_properties(0).total_memory / 1024**3:.2f} GB")
 
     gradient_accumulation_steps = max(1, int(config.get('gradient_accumulation_steps', 1)))
-    use_fp16 = bool(config.get('fp16', False)) and device.type == 'cuda'
-    if bool(config.get('fp16', False)) and device.type != 'cuda':
-        logger.warning('当前设备不是CUDA，fp16已自动禁用')
-    scaler = torch.cuda.amp.GradScaler(enabled=use_fp16)
-    logger.info(f"梯度累积步数: {gradient_accumulation_steps}")
-    logger.info(f"混合精度(fp16): {use_fp16}")
-    logger.info(f"梯度检查点: {bool(config.get('gradient_checkpointing', False))}")
     
     # ==================== 加载数据 ====================
     logger.info("加载数据集...")
@@ -559,6 +618,19 @@ def main():
         model.enable_gradient_checkpointing(logger)
     
     model.to(device)
+
+    precision_mode, use_fp16, use_bf16 = resolve_mixed_precision_mode(
+        config=config,
+        model=model,
+        device=device,
+        logger=logger,
+    )
+    config['mixed_precision'] = precision_mode
+    scaler = create_grad_scaler(enabled=use_fp16)
+
+    logger.info(f"梯度累积步数: {gradient_accumulation_steps}")
+    logger.info(f"混合精度训练: {precision_mode}")
+    logger.info(f"梯度检查点: {bool(config.get('gradient_checkpointing', False))}")
     
     # 打印模型参数量
     total_params = sum(p.numel() for p in model.parameters())
@@ -687,6 +759,7 @@ def main():
             device, logger, config['logging_steps'], config['max_grad_norm'],
             gradient_accumulation_steps=gradient_accumulation_steps,
             use_fp16=use_fp16,
+            use_bf16=use_bf16,
             scaler=scaler,
             writer=writer, global_step=global_step,
         )
@@ -697,6 +770,7 @@ def main():
         valid_loss, valid_metrics, _ = evaluate(
             model, valid_loader, criterion, device, logger,
             use_fp16=use_fp16,
+            use_bf16=use_bf16,
         )
         logger.info(f"验证损失: {valid_loss:.4f}")
         logger.info(f"验证JSD: {valid_metrics['jsd']:.4f} (±{valid_metrics['jsd_std']:.4f})")
@@ -838,6 +912,7 @@ def main():
         model_for_eval, test_loader, criterion, device, logger,
         print_examples=config['print_predict_examples'],
         use_fp16=use_fp16,
+        use_bf16=use_bf16,
     )
     
     logger.info(f"测试损失: {test_loss:.4f}")

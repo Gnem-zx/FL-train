@@ -4,7 +4,6 @@
     "valid_data_path": "/home/dev/deberta/data/checked/new-valid.json",
     "test_data_path": "/home/dev/deberta/data/checked/new-test.json",
     "output_dir": "/home/dev/deberta/out-seed/deberta-v3-large/full",
-    
     "loss_type": "kl_mse",
     "learning_rate": 1e-6,
     "num_epochs": 10,
@@ -16,19 +15,15 @@
     "batch_size": 16,
     "max_length": 300,
     "seed": 42,
-    
     "gradient_accumulation_steps": 1,
-    
     "num_classes": 3,
     "print_train_examples": 0,
     "print_predict_examples": 0,
-    
     "logging_steps": 20,
     "eval_steps": 100,
     "save_steps": 100,
     "save_total_limit": 3,
-    
-    "fp16": false,
+    "mixed_precision": "none",
     "gradient_checkpointing": true,
     "dataloader_num_workers": 4
 }
