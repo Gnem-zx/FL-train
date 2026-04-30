@@ -1,10 +1,10 @@
 {
-    "base_model_path": "/home/dev/deberta/out-seed-full/deberta-v3-large/full_42/full_train_20260413_044947/best_model",
+    "base_model_path": "/home/dev/model-train/out-full/t5-small/full/full_train_20260430_035950/best_model",
 
-    "train_data_path": "/home/dev/deberta/data/checked/new-train.json",
-    "valid_data_path": "/home/dev/deberta/data/checked/new-valid.json",
-    "test_data_path": "/home/dev/deberta/data/checked/new-test.json",
-    "output_dir": "/home/dev/deberta/out-seed-lora/deberta-v3-large/lora_500",
+    "train_data_path": "/home/dev/model-train/data/checked/new-train.json",
+    "valid_data_path": "/home/dev/model-train/data/checked/new-valid.json",
+    "test_data_path": "/home/dev/model-train/data/checked/new-test.json",
+    "output_dir": "/home/dev/model-train/out-lora/t5-small/lora",
 
     "loss_type": "kl_mse",
     "learning_rate": 2e-4,
@@ -34,7 +34,7 @@
     "gradient_checkpointing": true,
     "print_train_examples": 0,
     "print_predict_examples": 2,
-    "logging_steps": 20,
+    "logging_steps": 50,
     "save_steps": 100,
     "tb_enable": true,
     "tb_log_subdir": "tb",

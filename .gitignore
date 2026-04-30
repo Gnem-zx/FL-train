@@ -2,7 +2,7 @@
 
 
 out/
-out-seed-*/
+out-*/
 *.tar
 
 paper/
